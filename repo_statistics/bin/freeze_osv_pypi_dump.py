@@ -1,12 +1,21 @@
 #!/usr/bin/env python
 
-import argparse
+"""
+Freeze today's OSV PyPI vulnerability dump into a dated reference folder.
+
+Writes `<output_root>/dependency-reference-<date>/osv-pypi-<date>.zip` and records its
+provenance (sha256, size, GCS generation, last-modified) in that folder's `manifest.json`.
+"""
+
 import hashlib
 import json
 import logging
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
+
+import typer
 
 ###############################################################################
 
@@ -82,19 +91,25 @@ def freeze_osv_pypi_dump(
     return zip_path
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=freeze_osv_pypi_dump.__doc__)
-    parser.add_argument(
-        "output_root", type=Path, help="Folder to hold the dated reference dir."
-    )
-    parser.add_argument(
-        "--date", default=None, help="Snapshot date (YYYY-MM-DD), default today UTC."
-    )
-    parser.add_argument("--force", action="store_true", help="Replace an existing zip.")
-    args = parser.parse_args()
+app = typer.Typer()
+
+
+@app.command()
+def cli(
+    output_root: Annotated[Path, typer.Argument(help="Folder for the dated reference dir.")],
+    date: Annotated[
+        str | None, typer.Option(help="Snapshot date (YYYY-MM-DD), default today UTC.")
+    ] = None,
+    force: Annotated[bool, typer.Option(help="Replace an existing zip.")] = False,
+) -> None:
+    """Download the OSV PyPI dump into `dependency-reference-<date>/`."""
     logging.basicConfig(level=logging.INFO)
-    freeze_osv_pypi_dump(args.output_root, snapshot_date=args.date, force=args.force)
+    freeze_osv_pypi_dump(output_root, snapshot_date=date, force=force)
+
+
+def main() -> None:
+    app()
 
 
 if __name__ == "__main__":
-    main()
+    app()

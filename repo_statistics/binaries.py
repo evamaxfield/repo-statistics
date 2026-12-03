@@ -1,5 +1,13 @@
 #!/usr/bin/env python
 
+"""
+Install a CLI from a GitHub release tarball when it is missing from PATH.
+
+Shared by complexity, git-pkgs and gitleaks. Each caller passes its pinned release
+URLs and sha256 checksums per (os, arch); the tarball is verified before the binary is
+extracted to `~/.local/bin`, which is then added to PATH.
+"""
+
 import hashlib
 import logging
 import os
@@ -8,6 +16,7 @@ import shutil
 import subprocess
 import tarfile
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -106,12 +115,14 @@ def install_release_binary(
 def check_and_install_release_binary(
     binary_name: str,
     install_if_missing: bool,
-    release_assets: dict[tuple[str, str], tuple[str, str]],
+    release_assets: Mapping[tuple[str, str], tuple[str, str]],
+    post_install_args: list[str] | None = None,
 ) -> bool:
     """
     Return True if `binary_name` is on PATH, installing it first when allowed.
 
-    `release_assets` maps (os, arch) to (tarball url, sha256).
+    `release_assets` maps (os, arch) to (tarball url, sha256). `post_install_args` is a
+    command run once after a fresh install (e.g. to write default config).
     """
     if shutil.which(binary_name) is not None:
         return True
@@ -135,4 +146,12 @@ def check_and_install_release_binary(
             return False
 
         url, sha256 = release_assets[platform_key]
-        return install_release_binary(binary_name, url, sha256)
+        if not install_release_binary(binary_name, url, sha256):
+            return False
+        if post_install_args is not None:
+            try:
+                subprocess.run(post_install_args, capture_output=True, text=True, check=True)
+            except (subprocess.CalledProcessError, OSError) as e:
+                log.warning(f"`{' '.join(post_install_args)}` failed after install: {e}")
+                return False
+        return True

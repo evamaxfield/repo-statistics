@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from repo_statistics.ai_detection import (
+from repo_statistics.code_sampling import (
     parse_python_functions_from_source,
     parse_python_source_file,
 )

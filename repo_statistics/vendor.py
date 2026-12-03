@@ -1,16 +1,46 @@
 #!/usr/bin/env python
 
-from pathlib import PurePath
+"""
+Vendored-code directories.
 
-from .ai_detection import VENDOR_DIR_NAMES
+Code under one of these directory names (matched case-insensitively on any parent
+directory) was copied in from another project. Every check that reads file contents
+(SLOC, complexity, static analysis, code sampling, imports and the security scans)
+skips it when `exclude_vendor_dirs` is on. Commit-history metrics are not filtered.
+"""
+
+from pathlib import Path, PurePath
 
 ###############################################################################
 
+VENDOR_DIR_NAMES = frozenset(
+    {
+        "vendor",
+        "vendored",
+        "_vendor",
+        "third_party",
+        "thirdparty",
+        "third-party",
+        "3rdparty",
+        "external",
+        "extern",
+        "site-packages",
+        "venv",
+        ".venv",
+        "node_modules",
+    }
+)
+
 
 def in_vendor_dir(rel_path: str | PurePath) -> bool:
-    """Check whether any parent directory of the repo-relative path is a vendor dir."""
+    """Whether any parent directory of a repo-relative path is a vendor directory."""
     parts = PurePath(rel_path).parts[:-1]
     return any(part.lower() in VENDOR_DIR_NAMES for part in parts)
 
 
-__all__ = ["VENDOR_DIR_NAMES", "in_vendor_dir"]
+def is_vendored(path: str | Path, repo_dir: str | Path) -> bool:
+    """`in_vendor_dir` for a path under `repo_dir`; False for paths outside it."""
+    try:
+        return in_vendor_dir(Path(path).relative_to(repo_dir))
+    except ValueError:
+        return False

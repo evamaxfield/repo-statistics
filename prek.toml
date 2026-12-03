@@ -31,6 +31,7 @@ hooks = [
       "timeout-function-decorator>=2,<3",
       "tqdm>=4,<5",
       "multimetric>=2,<3",
+      "typer>=0.15",
       "packaging>=24",
       "pyeil>=0.5.1,<1",
       "ipython",

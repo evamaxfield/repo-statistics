@@ -1,5 +1,25 @@
 #!/usr/bin/env python
 
+"""
+Infer which version of each PyPI dependency a repo had installed at each year-end.
+
+Input: the per-year dependency lists and the dependency change events from
+`dependencies.py`, plus a frozen table of PyPI release dates (`ReleaseIndex`).
+Output: one row per (repo-year, package) with the inferred version, the range of versions
+that could have been installed, and how the version was found (`version_source`):
+
+1. a lockfile version, then an exact `==` pin;
+2. a pin that was later loosened is carried forward while the new constraint allows it;
+3. otherwise the newest release satisfying the constraint when the package was added
+   (the "anchor"), carried forward the same way;
+4. if the constraint later excludes the anchored version, the newest satisfying release
+   at that change (a "reanchor").
+
+Without a usable change history, the package is anchored at the first year-end it appears
+(`anchor_precision="year"`). Non-PyPI dependencies get an unresolved row so coverage stays
+visible.
+"""
+
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -59,11 +79,6 @@ def parse_timestamp(value: str | datetime | None) -> datetime | None:
         return None
 
 
-def _allows_prereleases(spec: SpecifierSet) -> bool:
-    # Prereleases only when the spec names one, as pip does by default.
-    return bool(spec.prereleases)
-
-
 class ReleaseIndex:
     """PyPI releases per PEP 503 name, from the frozen `release-dates.parquet`."""
 
@@ -112,7 +127,8 @@ class ReleaseIndex:
 
     def satisfying(self, name: str, before: datetime, spec: SpecifierSet) -> list[Release]:
         """Releases uploaded before `before` that satisfy `spec`, oldest version first."""
-        allow_pre = _allows_prereleases(spec)
+        # Prereleases only when the spec names one, as pip does by default.
+        allow_pre = bool(spec.prereleases)
         return [
             r
             for r in self._releases.get(name, [])
@@ -455,14 +471,14 @@ def infer_dependency_versions(  # noqa: C901
     releases: ReleaseIndex,
 ) -> list[dict]:
     """
-    Infer an installed version per repo-year and package (stage 3).
+    Infer an installed version per repo-year and package.
 
-    `dependency_rows` are `<stem>-dependencies.parquet` rows and `event_rows` are
-    `<stem>-dependency-events.parquet` rows, both keyed by `repository_url`
-    (dependency rows also by `timepoint_year`). `window_ends` maps
-    (repository_url, timepoint_year) to the snapshot window end. Packages with a
-    commit-precise episode in the change log anchor there; the rest fall back to
-    year-precision anchors from the per-year lists.
+    `dependency_rows` are `list_dependencies_at_commit` rows and `event_rows` are
+    `harvest_dependency_history` rows, both with a `repository_url` column (dependency
+    rows also with `timepoint_year`). `window_ends` maps (repository_url,
+    timepoint_year) to the year's window end. Packages with a commit-precise episode in
+    the change history anchor there; the rest fall back to year-precision anchors from
+    the per-year lists.
     """
     deps_by_repo: dict[str, dict[int, list[dict]]] = defaultdict(lambda: defaultdict(list))
     for row in dependency_rows:

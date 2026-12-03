@@ -2,7 +2,7 @@
 
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -403,7 +403,7 @@ def checked_subprocess_timeout(deadline: "Deadline | None", cap_seconds: float) 
 
 
 @contextmanager
-def worktree_at_commit(repo: Repo, commit_hex: str) -> Iterator[Repo]:
+def worktree_at_commit(repo: Repo, commit_hex: str) -> Generator[Repo]:
     """Yield a private, detached worktree of `repo` checked out at `commit_hex`.
 
     Every caller gets its own working directory backed by the shared clone's object

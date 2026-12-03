@@ -1,5 +1,18 @@
 #!/usr/bin/env python
 
+"""
+Security scans of one checkout.
+
+- Secrets: gitleaks over the snapshot (`sec_secret_snapshot_*`) or the full history
+  (`sec_secret_hist_*`). Secret values are never kept: findings are redacted, or reduced
+  to a keyed HMAC fingerprint when a key is given. Keys are never verified.
+- SAST: ruff's `S` (bandit) rules over `.py` and `.ipynb` files (`sec_sast_*`).
+- ML patterns: a stdlib-`ast` pass for unsafe model loading (`torch.load` without
+  `weights_only=True`, pickle-family loads, `trust_remote_code=True`) (`sec_ml_*`).
+
+Each scan returns per-repo-year counts and appends one row per finding to a sink.
+"""
+
 import ast
 import hashlib
 import hmac
@@ -137,7 +150,6 @@ class SecretsSnapshotResults(DataClassJsonMixin):
     sec_secret_snapshot_private_key_count: int | None = None
     sec_secret_snapshot_other_service_count: int | None = None
     sec_secret_snapshot_generic_count: int | None = None
-    sec_secret_snapshot_elapsed_seconds: float | None = None
 
 
 @dataclass
@@ -234,7 +246,6 @@ def scan_secrets_snapshot(
     if not _check_and_install_gitleaks_cli(install_gitleaks_if_missing):
         return SecretsSnapshotResults(sec_secret_snapshot_status="unavailable")
 
-    start = time.monotonic()
     repo_dir = _repo_dir(repo_path)
     try:
         timeout_seconds = checked_subprocess_timeout(
@@ -274,7 +285,6 @@ def scan_secrets_snapshot(
         sec_secret_snapshot_private_key_count=families["private_key"],
         sec_secret_snapshot_other_service_count=families["other_service"],
         sec_secret_snapshot_generic_count=families["generic"],
-        sec_secret_snapshot_elapsed_seconds=time.monotonic() - start,
     )
 
 
@@ -394,17 +404,16 @@ class SastResults(DataClassJsonMixin):
     sec_sast_sql_count: int | None = None
     sec_sast_archive_count: int | None = None
     sec_sast_request_timeout_count: int | None = None
-    sec_sast_elapsed_seconds: float | None = None
 
 
-def _python_and_notebook_files(repo_dir: Path) -> list[Path]:
+def _python_and_notebook_files(repo_dir: Path, exclude_vendor_dirs: bool) -> list[Path]:
     return sorted(
         f
         for f in repo_dir.rglob("*")
         if f.suffix in (".py", ".ipynb")
         and f.is_file()
         and ".git" not in f.relative_to(repo_dir).parts
-        and not in_vendor_dir(f.relative_to(repo_dir))
+        and not (exclude_vendor_dirs and in_vendor_dir(f.relative_to(repo_dir)))
     )
 
 
@@ -427,30 +436,29 @@ def scan_sast_ruff(  # noqa: C901
     repo_path: str | Path | Repo,
     deadline: Deadline | None = None,
     findings_sink: list[dict] | None = None,
+    exclude_vendor_dirs: bool = True,
 ) -> SastResults:
     """
-    Ruff's curated `S` subset over `.py` and `.ipynb` files outside vendor dirs.
+    Ruff's curated `S` subset over `.py` and `.ipynb` files (vendor dirs optionally skipped).
 
     Runs isolated from the repo's own config and ignores `noqa` comments. Findings
     count over files that parsed; files with syntax errors are counted separately.
     """
     if shutil.which("ruff") is None:
         log.warning(
-            "ruff CLI not found. Install via: pip install repo-statistics[security]. "
-            "Returning empty results."
+            "ruff CLI not found; it is a repo-statistics dependency. Returning empty results."
         )
         return SastResults(sec_sast_status="unavailable")
 
-    start = time.monotonic()
     repo_dir = _repo_dir(repo_path).resolve()
-    files = _python_and_notebook_files(repo_dir)
+    files = _python_and_notebook_files(repo_dir, exclude_vendor_dirs)
+    excluded_dirs = [*VENDOR_DIR_NAMES, ".git"] if exclude_vendor_dirs else [".git"]
     if not files:
         return SastResults(
             sec_sast_status="ok",
             sec_sast_files_scanned=0,
             sec_sast_parse_error_files=0,
             sec_sast_finding_count=0,
-            sec_sast_elapsed_seconds=time.monotonic() - start,
         )
 
     try:
@@ -469,7 +477,7 @@ def scan_sast_ruff(  # noqa: C901
                 ",".join(sorted(SAST_RULE_FAMILIES)),
                 # Case-sensitive here; the case-insensitive filter is applied below.
                 "--exclude",
-                ",".join(sorted([*VENDOR_DIR_NAMES, ".git"])),
+                ",".join(sorted(excluded_dirs)),
                 str(repo_dir),
             ],
             capture_output=True,
@@ -553,7 +561,6 @@ def scan_sast_ruff(  # noqa: C901
         sec_sast_sql_count=families["sql"],
         sec_sast_archive_count=families["archive"],
         sec_sast_request_timeout_count=families["request_timeout"],
-        sec_sast_elapsed_seconds=time.monotonic() - start,
     )
 
 
@@ -597,7 +604,6 @@ class MLPatternResults(DataClassJsonMixin):
     sec_ml_torch_load_no_weights_only_count: int | None = None
     sec_ml_trust_remote_code_count: int | None = None
     sec_ml_pickle_load_count: int | None = None
-    sec_ml_elapsed_seconds: float | None = None
 
 
 def _import_aliases(tree: ast.Module) -> dict[str, str]:
@@ -681,14 +687,14 @@ def scan_ml_patterns(
     notebook_script_paths: set[str] | None = None,
     deadline: Deadline | None = None,
     findings_sink: list[dict] | None = None,
+    exclude_vendor_dirs: bool = True,
 ) -> MLPatternResults:
     """
-    stdlib-`ast` pass over `.py` files outside vendor dirs.
+    stdlib-`ast` pass over `.py` files (vendor dirs optionally skipped).
 
-    Pass the AI-detection temp copy (notebooks converted) and its
-    `notebook_script_paths` to cover notebooks.
+    To cover notebooks, pass the converted copy from `code_sampling` and its
+    `notebook_script_paths`.
     """
-    start = time.monotonic()
     repo_dir = _repo_dir(repo_path)
     notebook_script_paths = notebook_script_paths or set()
     files_scanned = 0
@@ -698,7 +704,11 @@ def scan_ml_patterns(
     try:
         for fp in sorted(repo_dir.rglob("*.py")):
             rel = fp.relative_to(repo_dir)
-            if not fp.is_file() or ".git" in rel.parts or in_vendor_dir(rel):
+            if (
+                not fp.is_file()
+                or ".git" in rel.parts
+                or (exclude_vendor_dirs and in_vendor_dir(rel))
+            ):
                 continue
             if deadline is not None:
                 deadline.check()
@@ -744,14 +754,16 @@ def scan_ml_patterns(
         sec_ml_torch_load_no_weights_only_count=torch_missing + torch_false,
         sec_ml_trust_remote_code_count=counts["ml-trust-remote-code"],
         sec_ml_pickle_load_count=counts["ml-pickle-load"],
-        sec_ml_elapsed_seconds=time.monotonic() - start,
     )
 
 
 def torch_load_is_unsafe(rule_id: str, inferred_torch_version: str | None) -> bool:
     """
-    Stage-3 rule: an explicit `weights_only=False` is always unsafe; a bare
-    `torch.load` unless the repo-year's inferred torch is known to have the safe default.
+    Whether one `torch.load` finding is unsafe, given the repo-year's inferred torch.
+
+    An explicit `weights_only=False` is always unsafe. A bare `torch.load` is unsafe
+    unless the inferred torch is >= 2.6, where `weights_only=True` became the default;
+    an unknown or unparsable version counts as unsafe.
     """
     if rule_id == "ml-torch-load-weights-only-false":
         return True

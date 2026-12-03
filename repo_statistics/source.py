@@ -20,6 +20,7 @@ from .utils import (
     checked_subprocess_timeout,
     get_linguist_file_type,
 )
+from .vendor import in_vendor_dir, is_vendored
 
 ###############################################################################
 
@@ -66,6 +67,7 @@ class SLOCResults(DataClassJsonMixin):
 def compute_sloc_metrics(  # noqa: C901
     repo_path: str | Path | Repo,
     deadline: Deadline | None = None,
+    exclude_vendor_dirs: bool = True,
 ) -> SLOCResults:
     # Get Repo object from path if necessary
     if isinstance(repo_path, Repo):
@@ -130,6 +132,10 @@ def compute_sloc_metrics(  # noqa: C901
         unknown_lines_of_code = 0
         unknown_lines_of_comments = 0
         for file in sloc_results["files"]:
+            # pygount still reads vendored files; they are dropped from the counts here.
+            if exclude_vendor_dirs and is_vendored(file["path"], str(repo_dir)):
+                continue
+
             # Always add to total
             total_lines_of_code += file["codeCount"]
             total_lines_of_comments += file["documentationCount"]
@@ -362,6 +368,7 @@ def _notebook_code_line_count(path: Path) -> int:
 def compute_python_doc_and_notebook_metrics(
     repo_path: str | Path | Repo,
     deadline: Deadline | None = None,
+    exclude_vendor_dirs: bool = True,
 ) -> PythonDocAndNotebookResults:
     """Best-effort: all None (never partial counts) on any failure or when time runs short."""
     empty = PythonDocAndNotebookResults(
@@ -379,7 +386,9 @@ def compute_python_doc_and_notebook_metrics(
         for py_file in repo_dir.rglob("*.py"):
             if deadline is not None and deadline.remaining() < 5:
                 return empty
-            if not py_file.is_file():
+            if not py_file.is_file() or (
+                exclude_vendor_dirs and in_vendor_dir(py_file.relative_to(repo_dir))
+            ):
                 continue
             try:
                 file_docstrings, file_comments = _python_docstring_and_comment_lines(
@@ -395,9 +404,11 @@ def compute_python_doc_and_notebook_metrics(
         for notebook_file in repo_dir.rglob("*.ipynb"):
             if deadline is not None and deadline.remaining() < 5:
                 return empty
+            rel = notebook_file.relative_to(repo_dir)
             if (
                 not notebook_file.is_file()
-                or ".ipynb_checkpoints" in notebook_file.relative_to(repo_dir).parts
+                or ".ipynb_checkpoints" in rel.parts
+                or (exclude_vendor_dirs and in_vendor_dir(rel))
             ):
                 continue
             notebook_count += 1

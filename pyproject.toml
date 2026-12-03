@@ -41,6 +41,10 @@ dependencies = [
   "rapidfuzz>=3,<4",
   "tqdm>=4,<5",
   "multimetric>=2,<3",
+  "typer>=0.15",
+  "pyeil>=0.5.1,<1",
+  # The SAST scan's ruff; matches the ruff pinned in prek.toml.
+  "ruff==0.15.0",
 ]
 
 # extra dependencies
@@ -55,15 +59,8 @@ dev = [
 coiled = [
   "coiled>=1,<2",
 ]
-imports = [
-  "pyeil>=0.5.1,<1",
-]
-# Matches the ruff pinned in prek.toml.
-security = [
-  "ruff==0.15.0",
-]
-# AI-detection sampling only, without models or torch.
-ai-sampling = [
+# Code sampling without the AI-detection models (no torch).
+code-sampling = [
   "py-ascii-tree>=0.2,<1",
   "py-nb-to-src>=0.3",
 ]

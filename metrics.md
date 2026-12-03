@@ -17,6 +17,8 @@ Many metrics are scoped by **file type** (`{filetype}` = `total`, `programming`,
 
 **Identity de-duplication** (`deduplicate_contributor_identities=True`, default; `False` turns off every rule below) merges the identities of one human over the full history before the date window: `git log` applies `.mailmap` (`%aN`/`%aE`), then a shared non-generic email, then a GitHub noreply login (`123+login@users.noreply.github.com` and `login@users.noreply.github.com`; logins that share the numeric id `123` are one renamed account; a name equal to a login of 3+ characters), then the name-based rules (`fuzzy_identity_threshold=90`, `None` turns all of them off), which run on letter-only keys: equal keys; a lone first name and the one full name that starts with it, unless its own handles spell a different surname; a key that is a prefix of 8+ letters, or a handle that is an initial plus surname (`cgoldberg`); an email local part equal to the other side's GitHub login; an email domain equal to the other side's login; a login that is a first name plus 1-3 initials ending in the surname's initial; and rapidfuzz names at or above the threshold that also have a handle backing one of them. Different GitHub logins never merge on name rules, and placeholder keys (`unknown`, `root`, ...) and keys under 4 letters never merge on name alone. Bot and agent identities are never merged.
 
+**Vendored code** (`exclude_vendor_dirs=True`, default) is skipped by every check that reads file contents: SLOC and the Python docstring/notebook counts (section 6), complexity (12), static analysis (13), code sampling and AI detection (16, 17), SAST and the ML pass (20). A file is vendored when any parent directory is one of `vendor`, `vendored`, `_vendor`, `third_party`, `thirdparty`, `third-party`, `3rdparty`, `external`, `extern`, `site-packages`, `venv`, `.venv` or `node_modules` (case-insensitive; `vendor.VENDOR_DIR_NAMES`). Commit-history metrics (commit counts, lines changed, churn, contributors, timeseries), documentation checks and agent-config checks are not filtered. Import rows (18) flag vendored files with `in_vendor_dir` instead of dropping them, and the gitleaks secret scans (20) and git-pkgs dependency lists (19) cover the whole tree.
+
 | Metric Family | Representative Metrics | Description |
 |--------------|---------|-------------|
 | [Development Activity Pattern Metrics](#1-development-activity-pattern-metrics) | `{period}_{filetype}_changed_binary_entropy`, `{period}_{filetype}_changed_binary_variation`, `{period}_{filetype}_changed_binary_frac`, `{period}_{filetype}_changed_binary_gini`, `{period}_{filetype}_lines_changed_count_entropy`, `{period}_{filetype}_lines_changed_count_variation`, `{period}_{filetype}_lines_changed_count_gini` | Metrics measuring regularity and consistency of development effort over time, calculated per period span and file type to identify sustained engagement patterns versus bursty development |
@@ -34,7 +36,11 @@ Many metrics are scoped by **file type** (`{filetype}` = `total`, `programming`,
 | [Static Analysis Metrics](#13-static-analysis-metrics) | `halstead_volume_mean`, `halstead_difficulty_mean`, `halstead_effort_mean`, `halstead_timerequired_mean`, `halstead_bugprop_mean`, `maintainability_index_mean`, `operators_sum_mean`, `operands_sum_mean`, `static_analysis_file_count` | Halstead software science metrics and maintainability index computed across Python source files at the analysis end datetime |
 | [AI Commit Author Metrics](#14-ai-commit-author-metrics) | `ai_commit_author_{agent}_commit_count`, `ai_commit_coauthored_{agent}_commit_count`, `ai_commit_total_ai_associated_count`, `ai_commit_ai_associated_proportion`, `ai_commit_any_detected` | Metrics detecting AI agent involvement in commits via author identity, co-authored-by trailers and commit message markers, across agents: devin, sweep, copilot, codeium, claude, cursor, jules, gemini, aider, amp |
 | [AI Agent Configuration Metrics](#15-ai-agent-configuration-metrics) | `ai_agent_config_claude_md_exists`, `ai_agent_config_cursor_rules_exists`, `ai_agent_config_copilot_instructions_exists`, `ai_agent_config_aider_exists`, `ai_agent_config_cline_rules_exists`, `ai_agent_config_windsurf_rules_exists`, `ai_agent_config_agents_md_exists`, `ai_agent_config_any_exists` | Binary indicators of AI coding agent configuration files present in the repository at the analysis end datetime |
-| [AI Code Detection Metrics](#16-ai-code-detection-metrics) | `ai_detection_unique_files_checked`, `ai_detection_p25_ai_function_proportion`, `ai_detection_p50_ai_function_proportion`, `ai_detection_p75_ai_function_proportion`, `ai_detection_{percentile}_ai_confidence_mean`, `ai_detection_{percentile}_human_confidence_mean` | Per-function AI authorship classification scores at three complexity percentile thresholds (p25/p50/p75), measured at the analysis end datetime |
+| [AI Code Detection Metrics](#16-ai-code-detection-metrics) | `ai_detection_unique_files_checked`, `ai_detection_{dataset}_{model}_ai_function_proportion`, `ai_detection_{dataset}_{model}_ai_confidence_mean`, `ai_detection_new_status` | AI authorship classification scores over a fixed-budget random sample of functions and files, for the snapshot and for code added since the previous year-end |
+| [Code Sample](#17-code-sample) | per-unit rows: `scope`, `unit_type`, `file_path`, `unit_hash`, `line_count` | The functions and files drawn for AI detection, written as side outputs with or without the models |
+| [Imports](#18-imports) | `imports_files_scanned`, `imports_files_failed`, `imports_files_cached`, `imports_timed_out` | Python imports per file, categorized as stdlib, first-party or third-party |
+| [Dependencies and Dependency Versions](#19-dependencies-and-dependency-versions) | `sec_dep_list_status`, `sec_dep_declared_count`, `sec_dep_version_source_{source}_count`, `sec_vuln_{rule}_{flag}_count`, `sec_mal_{rule}_{flag}_count` | Declared dependencies, inferred installed versions and known vulnerable or malicious versions |
+| [Security Scans](#20-security-scans) | `sec_secret_snapshot_count`, `sec_secret_hist_cumulative_count`, `sec_sast_finding_count`, `sec_ml_torch_load_no_weights_only_count` | Leaked secrets (gitleaks), insecure code patterns (ruff `S`) and unsafe model loading |
 
 ---
 
@@ -137,7 +143,7 @@ Sets, as a column prefix: none = overall (every commit once), `human_`, `bot_`, 
 | `notebook_file_count` | `*.ipynb` files in the repository, excluding `.ipynb_checkpoints/` | Sizes notebook-based projects, for which pygount reports no SLOC | Metadata | |
 | `notebook_lines_of_code` | Non-blank lines of code-cell source across notebooks (nbformat 4; unparsable or v3 files count as notebooks with 0 lines) | Notebook-aware size | Context-dependent | |
 
-The four `python_*` and `notebook_*` metrics are best-effort: they are all null (never partial) if the analysis is close to its deadline or on any failure, and they are only computed when `compute_sloc_metrics` is on.
+The SLOC and the `python_*`/`notebook_*` counts skip vendored directories when `exclude_vendor_dirs` is on (default). The four `python_*` and `notebook_*` metrics are best-effort: they are all null (never partial) if the analysis is close to its deadline or on any failure, and they are only computed when `compute_sloc_metrics` is on.
 
 ## 7. Community Engagement Metrics
 
@@ -214,7 +220,7 @@ Metrics quantifying code volatility by measuring files that are modified more th
 
 ## 12. Code Complexity Metrics
 
-Cyclomatic complexity of Python source files, measured at the analysis end datetime. Requires `radon` or equivalent tool to be installed.
+Cyclomatic complexity of Python source files, measured at the analysis end datetime with thoughtbot's `complexity` CLI (0.3.0; installed from its x86_64 release when `install_complexity_if_missing` is on). Vendored directories are skipped when `exclude_vendor_dirs` is on (default).
 
 | Metric | Description | Sustainability Relationship | Directionality | Related Work |
 |--------|-------------|---------------------------|----------------|--------------|
@@ -226,7 +232,7 @@ Cyclomatic complexity of Python source files, measured at the analysis end datet
 
 ## 13. Static Analysis Metrics
 
-Halstead software science metrics and maintainability index, computed across Python source files at the analysis end datetime. All aggregate statistics (`mean`, `median`, `std`, `sum`) are computed over per-file values.
+Halstead software science metrics and maintainability index, computed across Python source files at the analysis end datetime (vendored directories skipped when `exclude_vendor_dirs` is on, default). All aggregate statistics (`mean`, `median`, `std`, `sum`) are computed over per-file values.
 
 | Metric | Description | Sustainability Relationship | Directionality | Related Work |
 |--------|-------------|---------------------------|----------------|--------------|
@@ -286,7 +292,7 @@ First-added datetimes are read from the unfiltered per-file history, so commits 
 
 AI authorship classification scores using one or more trained classifiers, computed over a **fixed-budget stratified random sample** of the repo's core Python functions/files at the analysis end datetime — not a complexity-percentile file selection (that approach was retired 2026-08-20; see `[[2026-08-20-ai-detection-at-scale-classification-plan]]` for the rationale and `[[2026-08-19-ai-detection-inference-investigation]]` for why the old approach produced an unstable year-over-year trend). No external `complexity` CLI dependency is involved in AI detection.
 
-**Sampling.** For function/script-granularity datasets (`paigsf`, `aigcodeset`, `codet_m4`), a bounded two-stage funnel: randomly sample up to 100 candidate files (`_AI_DETECTION_CANDIDATE_FILE_COUNT`, a fixed internal constant, K) from the repo's core-Python file set, AST-parse only those to pool their functions, then randomly sample up to `ai_detection_function_sample_size` functions from that pool (a caller-configurable parameter on `compute_ai_detection_metrics()` / `analyze_repository()`, default 50). For file-granularity datasets (`codemirage`, `combined`), a single-stage sample of up to `ai_detection_file_sample_size` files directly (same default, 20; no parsing needed — the whole file's text is the classification unit). If a repo-year has fewer available files/functions than the budget, whatever is available is used — no error, no padding. **The same function sample is scored against every requested function-granularity combo, and the same file sample against every requested file-granularity combo**, so results are directly comparable across combos/models for a given repo-year. An exact-text cache (keyed by a hash of the function/file source) can be threaded across repeated calls (e.g. a caller looping over a repo's annual timepoints) so unchanged code isn't reclassified — see `ai_detection_result_cache` on `compute_ai_detection_metrics()` / `analyze_repository()`.
+**Sampling.** For function/script-granularity datasets (`paigsf`, `aigcodeset`, `codet_m4`), a bounded two-stage funnel: randomly sample up to 100 candidate files (`code_sampling.CANDIDATE_FILE_COUNT`, a fixed constant, K) from the repo's core-Python file set, AST-parse only those to pool their functions, then randomly sample up to `ai_detection_function_sample_size` functions from that pool (a caller-configurable parameter on `compute_ai_detection_metrics()` / `analyze_repository()`, default 50). For file-granularity datasets (`codemirage`, `combined`), a single-stage sample of up to `ai_detection_file_sample_size` files directly (same default, 20; no parsing needed — the whole file's text is the classification unit). If a repo-year has fewer available files/functions than the budget, whatever is available is used — no error, no padding. **The same function sample is scored against every requested function-granularity combo, and the same file sample against every requested file-granularity combo**, so results are directly comparable across combos/models for a given repo-year. An exact-text cache (keyed by a hash of the function/file source) can be threaded across repeated calls (e.g. a caller looping over a repo's annual timepoints) so unchanged code isn't reclassified — see `ai_detection_result_cache` on `compute_ai_detection_metrics()` / `analyze_repository()`.
 
 Detection is parameterizable across a `(base_model, dataset)` combo matrix — 3 base models (`modern_bert`, `codebert`, `graphcodebert`) × 5 training datasets (`paigsf`, `aigcodeset`, `codemirage`, `codet_m4`, `combined`). Which combos actually run is controlled by the `ai_detection_model_combos` parameter (`compute_ai_detection_metrics()` / `analyze_repository()`), defaulting to `"ModernBERT"` (that base model across all 5 datasets — the sweep winner on every dataset). Only requested combos produce non-null values; the rest of the (up to 150) generated per-combo fields stay `None`.
 
@@ -295,7 +301,7 @@ Every dataset now produces the same shape of aggregate stats over its N-sample �
 | Metric | Description |
 |--------|-------------|
 | `ai_detection_core_files_available_count` | Total core-Python files found in the repo checkout at this datetime |
-| `ai_detection_vendored_files_count` | Core-Python files under a vendored directory (`VENDOR_DIR_NAMES`); they are left out of the sample unless `ai_detection_exclude_vendor_dirs` is off (default on) |
+| `ai_detection_vendored_files_count` | Core-Python files under a vendored directory (`vendor.VENDOR_DIR_NAMES`); they are left out of the sample (and of `ai_detection_core_files_available_count`) unless `exclude_vendor_dirs` is off (default on) |
 | `ai_detection_files_sampled_count` | Files actually sampled for file-granularity combos (up to 20) |
 | `ai_detection_candidate_files_sampled_count` | Candidate files drawn for the function-sampling funnel (up to 100) |
 | `ai_detection_functions_pooled_count` | Functions pooled from AST-parsing the candidate files |
@@ -345,6 +351,122 @@ The same classifiers also score the code added between consecutive year-end snap
 When a caller passes a list as `ai_detection_unit_scores` to `analyze_repository()`, every scored unit is appended to it as one row per unit and model (baseline units, plus new-code units when new-code scoring succeeds). Fields: `model` (combo key), `scope` (`snapshot`, `new_file`, `added_lines`, `changed_function`), `unit_type` (`file`, `snippet`, `function`), `file_path` (repo-relative; the converted `.py` name for notebooks), `from_notebook`, `function_name` (qualified key or null), `unit_hash` (first 16 hex characters of the sha256 of the scored text, the cache key), `line_count`, `changed_line_fraction` (changed functions only), `ai_probability` (`score` if the label is `ai`, else `1 - score`), `label`, `base_commit_hash` (new-code rows only) and `target_commit_hash` (= `meta_end_commit_hash`). The caller adds the repository and year keys.
 
 Calibration (correcting raw scores for the benchmark-to-real-world accuracy gap) is out of scope for this metric family today — raw scores are stored as-is, which keeps the door open for a calibration column to be added later without a rerun.
+
+## 17. Code Sample
+
+The functions and files that AI detection scores are drawn by `code_sampling.py`, which needs no models (`compute_code_sample=True`). With `compute_ai_detection_metrics=True` the models score the sample and fill the section 16 columns; with it off, only the sample-count columns of section 16 are filled and the score columns stay null. AI detection without sampling raises a `ValueError`. The same seed (`ai_detection_sampling_seed`) draws the same units either way. Which unit types are drawn follows `ai_detection_model_combos`: functions for function-granularity combos, files for file-granularity combos.
+
+Two optional side outputs on `analyze_repository()`:
+
+- `code_sample_units` (a list): one row per sampled unit, snapshot units first, then new-code units when the new-code pass succeeds. Fields: `scope` (`snapshot`, `new_file`, `added_lines`, `changed_function`), `unit_type` (`function`, `file`, `snippet`), `file_path` (repo-relative; the converted `.py` name for notebooks), `from_notebook`, `function_name` (qualified key or null), `unit_hash` (first 16 hex characters of the sha256 of the unit text), `line_count` (added lines for snippets), `changed_line_fraction` (changed functions only), `base_commit_hash` (new-code rows only) and `target_commit_hash` (= `meta_end_commit_hash`). These are the per-unit score rows of section 16 without `model`, `ai_probability` and `label`.
+- `code_sample_texts` (a dict): `unit_hash` -> unit text, for hashes not already in the dict. Pass the same dict across a repo's years to store each text once.
+
+## 18. Imports
+
+Computed by default (`compute_import_metrics`). pyeil extracts the top-level imports of every `.py` file at the analysis end datetime, notebooks included (read from their converted scripts). A content-hash cache (`import_cache`) can be passed across a repo's years so unchanged files are not re-parsed. Notebooks are only covered when `py-nb-to-src` (the `code-sampling` extra) is installed; otherwise the plain `.py` files are scanned.
+
+| Metric | Description |
+|--------|-------------|
+| `imports_files_scanned` | `.py` files whose imports were extracted (null on timeout) |
+| `imports_files_failed` | `.py` files that could not be read or parsed (null on timeout) |
+| `imports_files_cached` | Files whose imports came from the content-hash cache (null on timeout) |
+| `imports_timed_out` | True if extraction ran out of time; the counts are then null and no rows are written |
+| `imports_elapsed_seconds` | Wall time spent on import extraction |
+
+**Rows** (`imports_sink`): one per (file, import) with `target_commit_hash`, `file_path`, `file_hash` (first 16 hex characters of the content sha256), `from_notebook`, `is_core` (passes the code-sampling core-file filter), `in_vendor_dir`, `category` (`stdlib`, `first_party` or `third_party`) and `import_name`. An import is first-party if it is relative, or if any non-vendored `.py` stem or directory in the repo has that name. Import names are mapped to PyPI package names at analysis time (`imports.import_name_to_package`: rs-graph's alternate-name list, then pipreqs' mapping, then PEP 503 normalization of the name itself).
+
+## 19. Dependencies and Dependency Versions
+
+Computed by default (`compute_dependency_metrics`). git-pkgs (0.22.0) lists the dependencies declared in every manifest and lockfile at the end commit. `analyze_repository()` installs git-pkgs when missing (`install_git_pkgs_if_missing`, default on, like complexity).
+
+| Metric | Description |
+|--------|-------------|
+| `sec_dep_list_status` | `ok`, `timeout`, `error` or `unavailable` (git-pkgs not installed) |
+| `sec_dep_manifest_count` | Manifests (not lockfiles) declaring at least one dependency |
+| `sec_dep_lockfile_count` | Lockfiles declaring at least one dependency |
+| `sec_dep_declared_count` | Distinct (ecosystem, name) dependencies across all manifests and lockfiles |
+| `sec_dep_list_elapsed_seconds` | Wall time spent listing dependencies |
+
+**Rows** (`dependencies_sink`): one per (manifest, dependency) with `target_commit_hash`, `name`, `ecosystem`, `purl`, `requirement`, `dependency_type`, `manifest_path` and `manifest_kind`.
+
+**History**, called once per repo outside `analyze_repository()` (`dependencies.harvest_dependency_history`): `git pkgs init` then `git pkgs history`, giving one row per dependency change event (`commit_sha`, `committed_at`, `manifest_path`, `manifest_kind`, `ecosystem`, `name`, `change_type`, `requirement`, `previous_requirement`; commit messages and authors are dropped) and `dependency_history_status` (`ok`, `init_timeout`, `init_error`, `history_timeout`, `history_error`, `unavailable`), `dependency_history_event_count`, `dependency_history_init_seconds` and `dependency_history_elapsed_seconds`.
+
+**Inferred versions** (`dependency_versions.infer_dependency_versions`, run at analysis time over the rows above and a frozen PyPI release-date table built by `repo-statistics-build-release-dates`): one row per (repo-year, package) with `ecosystem`, `package`, `constraint`, `version_inferred`, `version_lower` and `version_upper` (the range that could have been installed), `versions_in_range`, `version_source`, `inferred_date_source`, `anchor_commit`, `anchor_time` and `anchor_precision` (`commit`, or `year` without a usable change history). `version_source` is, in order of preference: `lockfile`; `exact_pin` (`==`); `carried_pin` (an earlier pin still allowed by a looser constraint); `anchor` (the newest release satisfying the constraint when the package was added, carried forward while still allowed); `reanchor` (the constraint later excluded the anchored version, so the newest release satisfying it at that change); or `unresolved_vcs`, `unresolved_constraint`, `unresolved_no_release`, `unresolved_conda`, `unresolved_ecosystem` (non-PyPI). Poetry `^` and `~` constraints are translated to PEP 440 ranges.
+
+**Vulnerability and malicious-version matching** (`osv.match_dependency_versions`, against a frozen OSV PyPI dump from `repo-statistics-freeze-osv-pypi`). Records that alias each other (CVE, GHSA, PYSEC, MAL) form one alias group, counted once and named by its CVE if any (`finding_id`). Time rules: **T0** known as of the dump; **T1** published before the year's window end and not withdrawn by then; **T3** T1 plus a fixed release uploaded before the window end. Flags: **at_inferred** (the inferred version is affected), **possible** (some release in the possible range is affected), **certain** (every release in the range is affected). A group is malicious if any member is a `MAL-` record, has CWE-506, or is on a short hand list. Finding rows carry `finding_id`, `member_ids`, `family` (`vuln` or `malicious`), `package`, `version`, `severity` (the most severe `database_specific.severity` rating in the group, else `unknown`), `known_at`, `fixed_available_at`, `fix_disagreement` (group members disagree on whether the inferred version is affected) and `t{0,1,3}_{at_inferred,possible,certain}`.
+
+Per repo-year summary columns (`osv.summarize_dependency_security`), each alias group counted once per rule and flag:
+
+| Metric | Description |
+|--------|-------------|
+| `sec_dep_package_count` | Dependencies with an inferred-version row (all ecosystems) |
+| `sec_dep_pypi_package_count` | PyPI dependencies with an inferred-version row |
+| `sec_dep_version_source_{lockfile\|exact_pin\|carried_pin\|anchor\|reanchor\|unresolved}_count` | Rows per `version_source` (all `unresolved_*` sources pooled) |
+| `sec_dep_anchor_precision_year_count` | Rows anchored at year precision (no usable change history) |
+| `sec_vuln_{t0\|t1\|t3}_{at_inferred\|possible\|certain}_count` | Vulnerability alias groups matching under that time rule and flag |
+| `sec_vuln_{t0\|t1\|t3}_{at_inferred\|possible\|certain}_{critical\|high\|medium\|low\|unknown}_count` | The same, split by severity |
+| `sec_mal_{t0\|t1}_{at_inferred\|possible\|certain}_count` | Malicious-version alias groups under that time rule and flag (no T3: there is no fix) |
+
+## 20. Security Scans
+
+Computed by default, like every other family. Each scan has a status column (`ok`, `timeout`, `error` or `unavailable`) and its counts are null unless the status is `ok`. Findings are appended to `security_findings_sink` as rows with `tool`, `scope` (`snapshot` or `history`), `finding_id`, `family` and `file_ext` (plus `file_path` for ruff and the ML pass).
+
+**Secrets** (`compute_secret_metrics`): gitleaks 8.30.1 over the snapshot tree (`gitleaks dir`), all files; installed when missing (`install_gitleaks_if_missing`, default on, like complexity). Keys are never verified, and secret values, matches, paths and commits are dropped in-process. Without `secret_fingerprint_key`, gitleaks runs with `--redact`; with a key, each secret is kept only as a keyed HMAC-SHA256 fingerprint (`fingerprint_hmac`, first 32 hex characters) so repeated secrets can be counted once. Rule ids map to families: `ai_provider` (OpenAI, Anthropic, Hugging Face, Cohere, Perplexity, Bedrock), `cloud` (AWS, GCP, Azure, Alibaba, DigitalOcean), `code_host` (GitHub, GitLab, Bitbucket, PyPI upload, npm), `private_key`, `generic` (generic API key, JWT, curl auth) and `other_service`. The first four are the high-confidence families.
+
+| Metric | Description |
+|--------|-------------|
+| `sec_secret_snapshot_status` | Scan status |
+| `sec_secret_snapshot_count` | Findings in the snapshot tree |
+| `sec_secret_snapshot_distinct_count` | Distinct fingerprints (null without a fingerprint key) |
+| `sec_secret_snapshot_high_conf_count` | Findings in the high-confidence families |
+| `sec_secret_snapshot_{ai_provider\|cloud\|code_host\|private_key\|other_service\|generic}_count` | Findings per family |
+| `sec_secret_snapshot_elapsed_seconds` | Wall time spent on the snapshot scan |
+
+The full history (`gitleaks git`) is scanned once per repo outside `analyze_repository()` (`security.scan_secrets_history`: `sec_secret_hist_status`, `sec_secret_hist_finding_count`, `sec_secret_hist_elapsed_seconds`). History rows carry `commit_year` instead of a commit or path, and `security.summarize_secret_history` turns them into per-year columns:
+
+| Metric | Description |
+|--------|-------------|
+| `sec_secret_hist_introduced_in_window_count` | History findings committed in this year |
+| `sec_secret_hist_cumulative_count` | History findings committed in or before this year |
+| `sec_secret_hist_cumulative_high_conf_count` | The same, high-confidence families only |
+| `sec_secret_hist_cumulative_distinct_count` | Distinct fingerprints in or before this year (null without a fingerprint key or with none found) |
+
+**SAST** (`compute_sast_metrics`): ruff's bandit (`S`) rules, a curated subset grouped into families, over `.py` and `.ipynb` files (vendored directories skipped when `exclude_vendor_dirs` is on). Ruff runs isolated from the repo's own config and ignores `noqa` comments. Files that fail to parse (e.g. Python 2) are counted separately and their findings dropped.
+
+| Metric | Description |
+|--------|-------------|
+| `sec_sast_status` | Scan status (`unavailable` if the ruff CLI is not on PATH) |
+| `sec_sast_files_scanned` | `.py` and `.ipynb` files passed to ruff |
+| `sec_sast_parse_error_files` | Files ruff could not parse |
+| `sec_sast_finding_count` | Findings in files that parsed |
+| `sec_sast_findings_per_kloc` | Findings per 1,000 lines of parsed files (notebooks: code-cell lines) |
+| `sec_sast_deserialization_count` | `S301` pickle, `S506` unsafe YAML load |
+| `sec_sast_code_exec_count` | `S102` exec, `S307` eval |
+| `sec_sast_shell_count` | `S602`, `S604`, `S605` shell-injection-prone subprocess calls |
+| `sec_sast_tls_count` | `S501` requests without certificate check, `S323` unverified SSL context |
+| `sec_sast_hardcoded_password_count` | `S105`, `S106`, `S107` hard-coded passwords |
+| `sec_sast_weak_hash_count` | `S324` insecure hash functions |
+| `sec_sast_sql_count` | `S608` SQL built from strings |
+| `sec_sast_archive_count` | `S202` unsafe tarfile extraction |
+| `sec_sast_request_timeout_count` | `S113` requests without a timeout |
+| `sec_sast_elapsed_seconds` | Wall time spent on the SAST scan |
+
+**ML patterns** (`compute_ml_pattern_metrics`): a stdlib-`ast` pass over `.py` files and converted notebooks (vendored directories skipped when `exclude_vendor_dirs` is on). Calls are resolved through each file's imports, so `import torch as th; th.load(...)` counts. Rules: `ml-torch-load-weights-only-{true,missing,false}` (every `torch.load`, by its `weights_only` argument), `ml-trust-remote-code` (any call with `trust_remote_code=True`) and `ml-pickle-load` (`pickle`/`_pickle`/`dill`/`cloudpickle` `load(s)`, `pickle.Unpickler`, `joblib.load`, `pandas.read_pickle`, `numpy.load(allow_pickle=True)`). Safe `weights_only=True` calls only count toward the total and are not written as findings.
+
+| Metric | Description |
+|--------|-------------|
+| `sec_ml_status` | Scan status |
+| `sec_ml_files_scanned` | `.py` files that parsed |
+| `sec_ml_parse_error_files` | `.py` files that could not be read or parsed |
+| `sec_ml_torch_load_count` | All `torch.load` calls |
+| `sec_ml_torch_load_no_weights_only_count` | `torch.load` calls without `weights_only=True` (missing or `False`) |
+| `sec_ml_trust_remote_code_count` | Calls with `trust_remote_code=True` |
+| `sec_ml_pickle_load_count` | Pickle-family loads |
+| `sec_ml_elapsed_seconds` | Wall time spent on the ML pass |
+
+**The `torch.load` rule** is applied at analysis time with the repo-year's inferred torch version (`security.torch_load_is_unsafe`): an explicit `weights_only=False` is always unsafe; a bare `torch.load` is unsafe unless the inferred torch is 2.6 or later, where `weights_only=True` became the default. An unknown or unparsable torch version counts as unsafe.
+
+**Timers and timeouts.** Imports (section 18), dependencies (19) and every scan above have their own `*_elapsed_seconds` column, timed around the call so timeouts and failures count too. They run under the analysis deadline (`analyze_timeout_seconds`), and the external tools also have their own caps (git-pkgs 90 s, gitleaks 60 s, ruff 60 s). On a timeout they set their status column (`imports_timed_out` for imports) instead of failing the repo-year.
 
 ---
 

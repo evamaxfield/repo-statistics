@@ -17,6 +17,7 @@ from .utils import (
     checked_subprocess_timeout,
     get_linguist_file_type,
 )
+from .vendor import in_vendor_dir
 
 ###############################################################################
 
@@ -148,6 +149,7 @@ def _extract_file_metrics(file_data: dict) -> dict:
 def compute_static_analysis_metrics(  # noqa: C901
     repo_path: str | Path | Repo,
     deadline: Deadline | None = None,
+    exclude_vendor_dirs: bool = True,
 ) -> StaticAnalysisResults:
     # Check if multimetric CLI is available
     if shutil.which("multimetric") is None:
@@ -171,6 +173,7 @@ def compute_static_analysis_metrics(  # noqa: C901
         if (
             fp.is_file()
             and ".git" not in fp.parts
+            and not (exclude_vendor_dirs and in_vendor_dir(fp.relative_to(repo_dir)))
             and get_linguist_file_type(fp) == FileTypes.programming.value
         ):
             try:

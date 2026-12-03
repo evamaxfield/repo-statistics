@@ -1,11 +1,21 @@
 #!/usr/bin/env python
 
+"""
+Declared dependencies from manifests and lockfiles, via the git-pkgs CLI.
+
+- `list_dependencies_at_commit`: one row per (manifest, dependency) at one commit, plus
+  per-repo-year counts (`sec_dep_list_status`, `sec_dep_*_count`).
+- `harvest_dependency_history`: once per repo, one row per dependency change event over
+  the whole history (`dependency_history_*`). `dependency_versions.py` uses these events
+  to infer which version was installed each year.
+"""
+
 import json
 import logging
 import os
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,7 +67,6 @@ class DependencyListResults(DataClassJsonMixin):
     sec_dep_manifest_count: int | None = None
     sec_dep_lockfile_count: int | None = None
     sec_dep_declared_count: int | None = None
-    sec_dep_list_elapsed_seconds: float | None = None
 
 
 @dataclass
@@ -86,7 +95,7 @@ def _main_clone_dir(repo_path: str | Path | Repo) -> Path:
 
 
 @contextmanager
-def _db_path_or_temp(db_path: str | Path | None) -> Iterator[Path]:
+def _db_path_or_temp(db_path: str | Path | None) -> Generator[Path]:
     if db_path is not None:
         yield Path(db_path)
         return
@@ -137,7 +146,6 @@ def list_dependencies_at_commit(
     if not _check_and_install_git_pkgs_cli(install_git_pkgs_if_missing):
         return DependencyListResults(sec_dep_list_status="unavailable")
 
-    start = time.monotonic()
     clone_dir = _main_clone_dir(repo_path)
     try:
         timeout_seconds = checked_subprocess_timeout(deadline, _LIST_TIMEOUT_CAP_SECONDS)
@@ -195,7 +203,6 @@ def list_dependencies_at_commit(
         sec_dep_manifest_count=sum(1 for _, kind in manifests if kind != "lockfile"),
         sec_dep_lockfile_count=sum(1 for _, kind in manifests if kind == "lockfile"),
         sec_dep_declared_count=len({(r["ecosystem"], r["name"]) for r in rows}),
-        sec_dep_list_elapsed_seconds=time.monotonic() - start,
     )
 
 

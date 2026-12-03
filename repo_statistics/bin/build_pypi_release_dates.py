@@ -1,6 +1,15 @@
 #!/usr/bin/env python
 
-import argparse
+"""
+Build `release-dates.parquet`: the upload date of every PyPI release of every package
+the analyzed repos depend on.
+
+Dates come from the PyPI JSON API, with ecosyste.ms for versions PyPI no longer lists
+and OSV malicious records for removed malicious versions. Each package is fetched once:
+names are deduplicated, and every raw response is cached gzipped under the reference
+folder (`pypi-raw/`, `ecosystems-raw/`), so reruns only fetch packages not yet cached.
+"""
+
 import gzip
 import json
 import logging
@@ -12,8 +21,10 @@ from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
 
 import polars as pl
+import typer
 from tqdm import tqdm
 
 from ..dependencies import GIT_PKGS_VERSION
@@ -48,7 +59,7 @@ RELEASE_DATES_SCHEMA = {
 
 
 def collect_package_names(dependency_parquets: list[Path]) -> list[str]:
-    """Collect unique PEP 503 PyPI names from stage-1 dependency parquet files."""
+    """Collect unique PEP 503 PyPI names from dependency parquet files."""
     names: set[str] = set()
     for path in dependency_parquets:
         df = pl.read_parquet(path, columns=["name", "ecosystem"])
@@ -247,28 +258,29 @@ def build_release_dates(
     return out_path
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=build_release_dates.__doc__)
-    parser.add_argument("ref_dir", type=Path, help="The dependency-reference-<date> folder.")
-    parser.add_argument(
-        "dependency_parquets",
-        type=Path,
-        nargs="+",
-        help="Stage-1 dependency and dependency-events parquet files.",
-    )
-    parser.add_argument("--delay", type=float, default=0.25, help="Seconds between requests.")
-    parser.add_argument(
-        "--no-ecosystems", action="store_true", help="Skip the ecosyste.ms fallback."
-    )
-    args = parser.parse_args()
+app = typer.Typer()
+
+
+@app.command()
+def cli(
+    ref_dir: Annotated[Path, typer.Argument(help="The dependency-reference-<date> folder.")],
+    dependency_parquets: Annotated[
+        list[Path],
+        typer.Argument(help="Dependency parquet files (with `name` and `ecosystem`)."),
+    ],
+    delay: Annotated[float, typer.Option(help="Seconds between requests.")] = 0.25,
+    ecosystems: Annotated[bool, typer.Option(help="Use the ecosyste.ms fallback.")] = True,
+) -> None:
+    """Build `release-dates.parquet` in a frozen reference folder."""
     logging.basicConfig(level=logging.INFO)
     build_release_dates(
-        args.ref_dir,
-        args.dependency_parquets,
-        delay_seconds=args.delay,
-        use_ecosystems=not args.no_ecosystems,
+        ref_dir, dependency_parquets, delay_seconds=delay, use_ecosystems=ecosystems
     )
+
+
+def main() -> None:
+    app()
 
 
 if __name__ == "__main__":
-    main()
+    app()

@@ -1,5 +1,18 @@
 #!/usr/bin/env python
 
+"""
+Python imports per file, and import-name to PyPI-package mapping.
+
+`compute_import_metrics` runs pyeil over every `.py` file of a checkout (pass the
+converted copy from `code_sampling` to cover notebooks). It writes one row per
+(file, import) with the import's category (stdlib, first-party or third-party) and the
+file's `is_core` and `in_vendor_dir` flags, so vendored files are flagged, not dropped.
+It returns per-repo-year file counts (`imports_*` columns).
+
+The mapping helpers turn import names (`sklearn`) into PEP 503 package names
+(`scikit-learn`) at analysis time.
+"""
+
 import hashlib
 import logging
 import re
@@ -12,7 +25,7 @@ import yaml
 from dataclasses_json import DataClassJsonMixin
 from git import Repo
 
-from .ai_detection import _is_core_python_relpath
+from .code_sampling import is_core_python_file
 from .utils import AnalysisTimeoutError, Deadline
 from .vendor import in_vendor_dir
 
@@ -52,7 +65,7 @@ def _get_extractor() -> Any:
         except ImportError as e:
             raise ImportError(
                 "Missing required dependency for import extraction: pyeil. "
-                "Please install with 'pip install repo-statistics[imports]'."
+                "Please reinstall repo-statistics."
             ) from e
         extractor = Extractor()
         _EXTRACTOR_LOCAL.extractor = extractor
@@ -106,11 +119,10 @@ def compute_import_metrics(  # noqa: C901
     """
     Extract imports from every `.py` file under `repo_path` with pyeil.
 
-    Pass the AI-detection temp copy (notebooks already converted) together with
-    `notebook_script_paths` (repo-relative posix paths of converted scripts) to cover
-    notebooks. `import_cache` maps a file-content sha256 to pyeil's raw output and should
-    persist across a repo's years. One row per (file, import) is appended to
-    `imports_sink`; on timeout the rows from this call are removed and nulls returned.
+    To cover notebooks, pass the converted copy and its `notebook_script_paths`.
+    `import_cache` maps a file-content sha256 to pyeil's raw output; pass the same dict
+    across a repo's years. One row per (file, import) is appended to `imports_sink`; on
+    timeout nothing is appended and the counts are null.
     """
     if isinstance(repo_path, Repo):
         root = Path(repo_path.working_dir)
@@ -159,7 +171,7 @@ def compute_import_metrics(  # noqa: C901
 
             files_scanned += 1
             rel_str = rel.as_posix()
-            is_core = _is_core_python_relpath(rel)
+            is_core = is_core_python_file(rel)
             vendored = in_vendor_dir(rel)
             from_notebook = rel_str in notebook_script_paths
             for import_name, category in sorted(_categorize(raw, repo_modules).items()):

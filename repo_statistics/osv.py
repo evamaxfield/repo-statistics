@@ -1,5 +1,20 @@
 #!/usr/bin/env python
 
+"""
+Match inferred dependency versions against a frozen OSV PyPI dump.
+
+`OSVIndex` loads the dump and collapses alias groups (records describing the same
+vulnerability, e.g. a CVE, its GHSA and its PYSEC) into one finding id each.
+`match_dependency_versions` turns the rows from `dependency_versions` into one finding
+row per (repo-year, package, alias group), and `summarize_dependency_security` counts
+them per repo-year into `sec_dep_*`, `sec_vuln_*` and `sec_mal_*` columns.
+
+Three time rules say what could have been known: T0 known as of the dump, T1 published
+before the year's window end, T3 published and a fixed release out before the window
+end. Three flags say how sure the match is: affected at the inferred version, possibly
+affected (some release in the possible range), certainly affected (every release).
+"""
+
 import json
 import zipfile
 from collections import defaultdict
@@ -280,7 +295,7 @@ class OSVIndex:
 
 
 ###############################################################################
-# Matching (stage 3)
+# Matching
 
 
 def _flags(
