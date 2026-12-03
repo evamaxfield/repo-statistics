@@ -8,15 +8,19 @@ import random
 import re
 import shutil
 import subprocess
+import textwrap
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, make_dataclass
 from difflib import SequenceMatcher
 from fnmatch import fnmatch
+from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
+import numpy as np
 import polars as pl
 from dataclasses_json import DataClassJsonMixin
 from git import Repo
@@ -64,6 +68,25 @@ _EXCLUDE_PACKAGING_FILENAMES = frozenset(
 )
 
 _EXCLUDE_TEST_FILENAME_PATTERNS = ("test_*", "*_test", "test-*")
+
+# Vendored and environment directories, excluded unless `exclude_vendor_dirs` is off.
+VENDOR_DIR_NAMES = frozenset(
+    {
+        "vendor",
+        "vendored",
+        "_vendor",
+        "third_party",
+        "thirdparty",
+        "third-party",
+        "3rdparty",
+        "external",
+        "extern",
+        "site-packages",
+        "venv",
+        ".venv",
+        "node_modules",
+    }
+)
 
 ###############################################################################
 
@@ -219,6 +242,7 @@ def _make_ai_detection_results_dataclass() -> type:
         # small repos. See the staged-rollout checks in the plan doc.
         ("ai_detection_unique_files_checked", int, field(default=0)),
         ("ai_detection_core_files_available_count", int, field(default=0)),
+        ("ai_detection_vendored_files_count", int, field(default=0)),
         ("ai_detection_files_sampled_count", int, field(default=0)),
         ("ai_detection_candidate_files_sampled_count", int, field(default=0)),
         ("ai_detection_functions_pooled_count", int, field(default=0)),
@@ -286,12 +310,6 @@ class AIAgentConfigResults(DataClassJsonMixin):
     ai_agent_config_any_first_added_datetime: str | None
 
 
-def _empty_results() -> DataClassJsonMixin:
-    # Every generated field defaults to 0 (unique_files_checked) or None (everything
-    # else), so an "empty" result is just the dataclass's own defaults.
-    return AIDetectionResults()
-
-
 ###############################################################################
 
 
@@ -324,6 +342,53 @@ def _get_core_python_file_set(repo_path: Path) -> list[Path]:
     file_list = sorted(file_list, key=lambda f: str(f.relative_to(repo_path)))
 
     return file_list
+
+
+def _in_vendor_dir(dir_parts: Iterable[str]) -> bool:
+    return any(part.lower() in VENDOR_DIR_NAMES for part in dir_parts)
+
+
+###############################################################################
+
+# Copy of sci_soft_models.ai_detection_clf's parser, so sampling never imports torch.
+# repo_statistics/tests/test_parser_parity.py checks the two copies agree.
+
+
+def parse_python_functions_from_source(source_text: str, name_prefix: str) -> dict[str, str]:
+    """Map each function's qualified key (`prefix.Class.func`) to its dedented source.
+
+    Returns an empty dict if `source_text` has a syntax error.
+    """
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return {}
+    source_lines = source_text.splitlines(keepends=True)
+
+    functions: dict[str, str] = {}
+
+    def _walk(nodes: list[ast.AST], path_prefix: list[str]) -> None:
+        for node in nodes:
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                qualified = [*path_prefix, node.name]
+                key = f"{name_prefix}.{'.'.join(qualified)}"
+                raw = "".join(source_lines[node.lineno - 1 : node.end_lineno])
+                source = textwrap.dedent(raw)
+                functions[key] = source
+            elif isinstance(node, ast.ClassDef):
+                _walk(list(ast.iter_child_nodes(node)), [*path_prefix, node.name])
+            else:
+                _walk(list(ast.iter_child_nodes(node)), path_prefix)
+
+    _walk(list(ast.iter_child_nodes(tree)), [])
+    return functions
+
+
+def parse_python_source_file(filepath: Path | str) -> dict[str, str]:
+    """Extract every function definition from a Python file, keyed by file stem."""
+    filepath = Path(filepath)
+    source_text = filepath.read_text()
+    return parse_python_functions_from_source(source_text, name_prefix=filepath.stem)
 
 
 ###############################################################################
@@ -425,9 +490,11 @@ def _unit_score_rows(
     ]
 
 
-def _is_core_python_relpath(rel: PurePosixPath) -> bool:
+def _is_core_python_relpath(rel: PurePosixPath, exclude_vendor_dirs: bool = True) -> bool:
     """Repo-relative twin of `_get_core_python_file_set`'s filters."""
     if any(part.lower() in _EXCLUDE_DIR_NAMES for part in rel.parts[:-1]):
+        return False
+    if exclude_vendor_dirs and _in_vendor_dir(rel.parts[:-1]):
         return False
     if rel.name in _EXCLUDE_PACKAGING_FILENAMES:
         return False
@@ -648,6 +715,7 @@ def _find_new_code_candidates(
     target_commit: str,
     repo_dir: Path,
     deadline: Deadline,
+    exclude_vendor_dirs: bool = True,
 ) -> tuple[dict[str, _ChangedFile], dict[str, int]]:
     """Core .py/.ipynb files that gained code since the base commit, plus the numstat
     added-line count of every changed file.
@@ -680,7 +748,7 @@ def _find_new_code_candidates(
         if added is None or (not changed.is_added and added == 0):
             continue
         # Same test/packaging/excluded-dir filters as the snapshot, on the script path.
-        if _is_core_python_relpath(PurePosixPath(_as_script_relpath(rel))):
+        if _is_core_python_relpath(PurePosixPath(_as_script_relpath(rel)), exclude_vendor_dirs):
             candidates[rel] = changed
     return candidates, added_line_counts
 
@@ -852,286 +920,333 @@ def _pool_changed_functions(
 ###############################################################################
 
 
-def compute_ai_detection_metrics(  # noqa: C901
+def ai_detection_combo_granularities(combo_keys: Iterable[str]) -> dict[str, str]:
+    """Granularity ("function" or "file") of each explicit combo key; no models needed."""
+    registry = _all_ai_detection_combo_keys()
+    combo_keys = list(combo_keys)
+    unknown = [k for k in combo_keys if k not in registry]
+    if unknown:
+        raise ValueError(
+            f"Unknown AI-detection combo key(s): {unknown}. Available: {sorted(registry)}"
+        )
+    return {k: _AI_DETECTION_DATASET_GRANULARITY[registry[k][1]] for k in combo_keys}
+
+
+def aggregate_ai_detection_units(unit: str, scored: list[dict]) -> dict:
+    """Aggregate stats over a combo's N-sample of classified functions/files.
+
+    `scored` is a list of `{"label": "ai" | "human", "score": float}` dicts, where
+    `score` is the confidence in the predicted label -- one per sampled function
+    (function-granularity combos) or per sampled file (file-granularity combos).
+    """
+    total = len(scored)
+    if total == 0:
+        return {
+            f"total_{unit}_count": 0,
+            f"ai_{unit}_count": None,
+            f"human_{unit}_count": None,
+            f"ai_{unit}_proportion": None,
+            "ai_confidence_mean": None,
+            "ai_confidence_std": None,
+            "ai_confidence_median": None,
+            "human_confidence_mean": None,
+            "human_confidence_std": None,
+            "human_confidence_median": None,
+        }
+    ai_items = [s for s in scored if s["label"] == "ai"]
+    human_items = [s for s in scored if s["label"] != "ai"]
+    ai_count = len(ai_items)
+    human_count = len(human_items)
+    ai_proportion = ai_count / total
+
+    def _stats(
+        items: "list[dict]",
+    ) -> "tuple[float | None, float | None, float | None]":
+        if not items:
+            return None, None, None
+        scores = np.array([i["score"] for i in items])
+        return float(np.mean(scores)), float(np.std(scores)), float(np.median(scores))
+
+    ai_mean, ai_std, ai_median = _stats(ai_items)
+    human_mean, human_std, human_median = _stats(human_items)
+    return {
+        f"total_{unit}_count": total,
+        f"ai_{unit}_count": ai_count,
+        f"human_{unit}_count": human_count,
+        f"ai_{unit}_proportion": ai_proportion,
+        "ai_confidence_mean": ai_mean,
+        "ai_confidence_std": ai_std,
+        "ai_confidence_median": ai_median,
+        "human_confidence_mean": human_mean,
+        "human_confidence_std": human_std,
+        "human_confidence_median": human_median,
+    }
+
+
+def aggregate_ai_detection_fields(prefix: str, combo_scores: dict[str, list[dict]]) -> dict:
+    """Per-combo aggregate columns, named `{prefix}{dataset}_{model}_{stat}`."""
+    combo_registry = _all_ai_detection_combo_keys()
+    fields: dict[str, Any] = {}
+    for combo_key, scored in combo_scores.items():
+        base_model, dataset = combo_registry[combo_key]
+        dataset_col = _ai_detection_column_safe(dataset)
+        model_col = _ai_detection_column_safe(base_model)
+        granularity = _AI_DETECTION_DATASET_GRANULARITY[dataset]
+        for stat_name, value in aggregate_ai_detection_units(granularity, scored).items():
+            fields[f"{prefix}{dataset_col}_{model_col}_{stat_name}"] = value
+    return fields
+
+
+def _unit_manifest_rows(
+    units: list[dict],
+    base_commit_hash: str | None,
+    target_commit_hash: str | None,
+) -> list[dict]:
+    """Build per-unit rows without model, score or text (sample-only mode)."""
+    return [
+        {
+            **{key: value for key, value in unit.items() if key != "text"},
+            "base_commit_hash": base_commit_hash,
+            "target_commit_hash": target_commit_hash,
+        }
+        for unit in units
+    ]
+
+
+def _classify_batch_cached(
+    clf: "Pipeline",
+    texts: list[str],
+    combo_cache: dict[str, dict],
+    deadline: Deadline | None,
+) -> tuple[list[dict], int, int]:
+    """Classify texts, reusing `combo_cache` hits; returns (results, hits, misses)."""
+    cache_hits = 0
+    cache_misses = 0
+    results: list[dict | None] = [None] * len(texts)
+    miss_indices: list[int] = []
+    miss_texts: list[str] = []
+    for i, text in enumerate(texts):
+        text_hash = hashlib.sha256(text.encode()).hexdigest()
+        cached = combo_cache.get(text_hash)
+        if cached is not None:
+            cache_hits += 1
+            results[i] = cached
+        else:
+            cache_misses += 1
+            miss_indices.append(i)
+            miss_texts.append(text)
+
+    # Sorting by length cuts padding; predictions don't depend on batch composition.
+    order = sorted(range(len(miss_texts)), key=lambda j: len(miss_texts[j]))
+    miss_indices = [miss_indices[j] for j in order]
+    miss_texts = [miss_texts[j] for j in order]
+
+    # Chunk inference so the deadline is checked between batches rather than only
+    # before an unbounded whole-sample run.
+    for start in range(0, len(miss_texts), _AI_DETECTION_INFERENCE_BATCH_SIZE):
+        if deadline is not None:
+            deadline.check()
+        batch_indices = miss_indices[start : start + _AI_DETECTION_INFERENCE_BATCH_SIZE]
+        batch_texts = miss_texts[start : start + _AI_DETECTION_INFERENCE_BATCH_SIZE]
+        outputs = clf(batch_texts, batch_size=_AI_DETECTION_INFERENCE_BATCH_SIZE)
+        for i, text, output in zip(batch_indices, batch_texts, outputs, strict=True):
+            text_hash = hashlib.sha256(text.encode()).hexdigest()
+            scored = {"label": output["label"], "score": output["score"]}
+            combo_cache[text_hash] = scored
+            results[i] = scored
+
+    return cast("list[dict]", results), cache_hits, cache_misses
+
+
+def _sample_new_code_units(
+    rng: random.Random,
+    base_commit: str,
+    target_commit: str,
+    repo_dir: Path,
+    temp_dir: Path,
+    notebook_scripts: dict[str, Path],
+    sample_functions: bool,
+    sample_files: bool,
+    function_sample_size: int,
+    file_sample_size: int,
+    exclude_vendor_dirs: bool,
+    deadline: Deadline,
+) -> tuple[dict, list[dict], list[dict]]:
+    """Sample the code added between the base and target commits.
+
+    Returns (count fields, file units, sampled changed-function units).
+    """
+    # 1. Candidate files: core .py/.ipynb files that gained code since the base.
+    candidates, added_line_counts = _find_new_code_candidates(
+        base_commit, target_commit, repo_dir, deadline, exclude_vendor_dirs
+    )
+    candidate_rels = sorted(candidates)
+    added_files_count = sum(1 for changed in candidates.values() if changed.is_added)
+    # Notebook numstat counts JSON lines, so notebooks are left out of the line total.
+    added_lines_count = sum(
+        added_line_counts[rel] for rel in candidate_rels if not _is_notebook(rel)
+    )
+
+    # 2. Two samples from the candidates, drawn in this order so a seed reproduces them.
+    # File sample: .py files whose numstat already clears the line floor, plus every
+    # notebook (its JSON numstat can't be compared; the floor is applied to its unit).
+    file_pool = [
+        rel
+        for rel in candidate_rels
+        if _is_notebook(rel) or added_line_counts[rel] >= _AI_DETECTION_MIN_FILE_LINE_COUNT
+    ]
+    file_sample: list[str] = []
+    if sample_files:
+        file_sample = rng.sample(file_pool, min(file_sample_size, len(file_pool)))
+    # Funnel sample: up to K candidate files to parse for changed functions, the same
+    # two-stage funnel as the snapshot.
+    funnel_sample: list[str] = []
+    if sample_functions:
+        funnel_sample = rng.sample(
+            candidate_rels, min(_AI_DETECTION_CANDIDATE_FILE_COUNT, len(candidate_rels))
+        )
+
+    # 3. Read each sampled file once, even if it is in both samples.
+    texts, script_paths = _read_new_code_texts(
+        list(dict.fromkeys([*file_sample, *funnel_sample])),
+        temp_dir,
+        notebook_scripts,
+        deadline,
+    )
+
+    # 4. Which lines of each read file are new since the base commit.
+    added_by_rel = _find_added_lines(
+        texts, candidates, base_commit, target_commit, repo_dir, deadline
+    )
+
+    # 5. Build the units: whole-file/snippet units, then sampled changed functions.
+    file_units = _build_file_units(file_sample, texts, candidates, added_by_rel)
+    pooled_functions = _pool_changed_functions(
+        funnel_sample,
+        texts,
+        script_paths,
+        added_by_rel,
+        parse_python_source_file,
+        deadline,
+    )
+    sampled_function_units = rng.sample(
+        pooled_functions, min(function_sample_size, len(pooled_functions))
+    )
+
+    fields: dict[str, Any] = {
+        "ai_detection_new_added_files_count": added_files_count,
+        "ai_detection_new_modified_files_count": len(candidates) - added_files_count,
+        "ai_detection_new_added_lines_count": added_lines_count,
+        "ai_detection_new_file_units_pooled_count": len(file_pool),
+        "ai_detection_new_whole_file_units_scored_count": sum(
+            1 for u in file_units if u["scope"] == "new_file"
+        ),
+        "ai_detection_new_snippet_units_scored_count": sum(
+            1 for u in file_units if u["scope"] == "added_lines"
+        ),
+        "ai_detection_new_candidate_files_sampled_count": len(funnel_sample),
+        "ai_detection_new_functions_pooled_count": len(pooled_functions),
+        "ai_detection_new_functions_sampled_count": len(sampled_function_units),
+    }
+    return fields, file_units, sampled_function_units
+
+
+@dataclass
+class ConvertedPythonTree:
+    """A `.git`-free copy of a checkout with notebooks converted to `.py` scripts."""
+
+    path: Path
+    # Repo-relative notebook path -> its converted script.
+    notebook_scripts: dict[str, Path]
+    # Repo-relative posix paths of the converted scripts.
+    notebook_script_paths: set[str]
+
+
+@contextmanager
+def converted_python_tree(repo_dir: Path) -> Iterator[ConvertedPythonTree]:
+    """Yield a temporary converted copy of `repo_dir`; removed on exit."""
+    try:
+        from nb_to_src import convert_directory
+    except ImportError as e:
+        raise ImportError(
+            f"Missing required dependency for notebook conversion: {e.name}. "
+            "Please install with 'pip install repo-statistics[ai-sampling]'."
+        ) from e
+
+    with TemporaryDirectory() as tmpdir:
+        temp_dir = Path(tmpdir) / "repo"
+        shutil.copytree(repo_dir, temp_dir, ignore=shutil.ignore_patterns(".git"))
+        print("Repository copied to temporary directory for AI detection.")  # Debug print
+
+        conversion = convert_directory(temp_dir, recursive=True, show_progress=False)
+        temp_dir_resolved = temp_dir.resolve()
+        notebook_scripts = {
+            src.relative_to(temp_dir_resolved).as_posix(): script
+            for src, script in conversion.converted.items()
+            if src.suffix == ".ipynb"
+        }
+        notebook_script_paths = {
+            script.relative_to(temp_dir_resolved).as_posix()
+            for script in notebook_scripts.values()
+        }
+        print("Jupyter notebooks converted to Python files for AI detection.")  # Debug print
+        yield ConvertedPythonTree(temp_dir, notebook_scripts, notebook_script_paths)
+
+
+# Scores one scope's units ("snapshot" or "new_code"), given by granularity, under a
+# deadline; returns {combo_key: [{"label", "score"}, ...]} aligned with that combo's units.
+UnitScorer = Callable[[str, dict[str, list[dict]], Deadline | None], dict[str, list[dict]]]
+
+
+@dataclass
+class AIDetectionSample:
+    """One repo-year's sampled AI-detection units, plus scores when a scorer was given."""
+
+    fields: dict[str, Any]
+    # False when there were no core files or sampling failed; `fields` is then minimal.
+    sampled: bool = False
+    snapshot_units: dict[str, list[dict]] = field(default_factory=dict)
+    new_code_units: dict[str, list[dict]] = field(default_factory=dict)
+    snapshot_scores: dict[str, list[dict]] = field(default_factory=dict)
+    new_code_scores: dict[str, list[dict]] = field(default_factory=dict)
+
+
+def sample_ai_detection_units(  # noqa: C901
     repo_path: str | Path | Repo,
-    ai_detection_model_combos: "str | list[str] | None" = None,
-    loaded_ai_detection_clf_models: "dict | None" = None,
-    hf_token: str | None = None,
-    ai_detection_result_cache: dict[str, dict[str, dict]] | None = None,
-    # Controls reproducibility of the stratified-random sampling, not persistence of RNG
-    # state across calls: same seed + same candidate file/function population at call
-    # time -> same sample. A different population (files added/removed/changed between
-    # timepoints) can still yield a different sample with the same seed -- expected, not
-    # a bug, since the sample is drawn from a different population. Default None keeps
-    # today's nondeterministic (fresh-entropy-per-call) behavior unchanged.
+    granularities: Collection[str],
+    # Same seed + same candidate file/function population at call time -> same sample.
+    # Default None keeps nondeterministic (fresh-entropy-per-call) sampling.
     ai_detection_sampling_seed: int | None = None,
-    # N -- how many functions/files, respectively, to sample per repo-year for
-    # function-granularity vs file-granularity combos. Two separate params since the
-    # code already distinguishes the two granularities and may want different
-    # budgets. Not to be confused with compute_ai_detection_metrics' unrelated
-    # "sample size" param, which controls the number of repos to process.
     ai_detection_function_sample_size: int = 50,
     ai_detection_file_sample_size: int = 20,
     deadline: Deadline | None = None,
     compute_new_code_ai_detection: bool = True,
     ai_detection_new_code_timeout_seconds: float = 60.0,
-    # Sink for one row per scored unit and model; the caller passes a fresh list per call.
-    ai_detection_unit_scores: list[dict] | None = None,
     new_code_base_commit: str | None = None,
     new_code_target_commit: str | None = None,
-) -> DataClassJsonMixin:
-    if ai_detection_model_combos is None:
-        ai_detection_model_combos = list(DEFAULT_AI_DETECTION_MODEL_COMBOS)
+    exclude_vendor_dirs: bool = True,
+    unit_scorer: UnitScorer | None = None,
+    # A caller-owned converted copy to reuse; one is made per call otherwise.
+    converted_tree: ConvertedPythonTree | None = None,
+) -> AIDetectionSample:
+    """Draw the snapshot and new-code AI-detection samples for one repo-year.
 
-    try:
-        import numpy as np
-        from nb_to_src import convert_directory
-        from sci_soft_models.ai_detection_clf import (  # type: ignore[import-untyped]
-            load_ai_detection_clf_models,  # type: ignore[misc]
-            parse_python_source_file,
-        )
-    except ImportError as e:
+    The only sampler: the inline path passes `unit_scorer` so scoring runs at the same
+    points and under the same deadlines as before, and the sample-only path passes none.
+    No draw reads a score, so both paths draw the same units for the same seed.
+    """
+    if find_spec("nb_to_src") is None:
         raise ImportError(
-            f"Missing required dependency for AI detection: {e.name}. "
-            "Please install with 'pip install repo-statistics[ai]' to use this feature."
-        ) from e
-
-    def _compute_aggregate_stats(unit: str, scored: "list[dict]") -> dict:
-        """Aggregate stats over a combo's N-sample of classified functions/files.
-
-        `scored` is a list of `{"label": "ai" | "human", "score": float}` dicts —
-        one per sampled function (function-granularity combos) or per sampled file
-        (file-granularity combos). Same shape either way, so one implementation
-        covers both.
-        """
-        total = len(scored)
-        if total == 0:
-            return {
-                f"total_{unit}_count": 0,
-                f"ai_{unit}_count": None,
-                f"human_{unit}_count": None,
-                f"ai_{unit}_proportion": None,
-                "ai_confidence_mean": None,
-                "ai_confidence_std": None,
-                "ai_confidence_median": None,
-                "human_confidence_mean": None,
-                "human_confidence_std": None,
-                "human_confidence_median": None,
-            }
-        ai_items = [s for s in scored if s["label"] == "ai"]
-        human_items = [s for s in scored if s["label"] != "ai"]
-        ai_count = len(ai_items)
-        human_count = len(human_items)
-        ai_proportion = ai_count / total
-
-        def _stats(
-            items: "list[dict]",
-        ) -> "tuple[float | None, float | None, float | None]":
-            if not items:
-                return None, None, None
-            scores = np.array([i["score"] for i in items])
-            return float(np.mean(scores)), float(np.std(scores)), float(np.median(scores))
-
-        ai_mean, ai_std, ai_median = _stats(ai_items)
-        human_mean, human_std, human_median = _stats(human_items)
-        return {
-            f"total_{unit}_count": total,
-            f"ai_{unit}_count": ai_count,
-            f"human_{unit}_count": human_count,
-            f"ai_{unit}_proportion": ai_proportion,
-            "ai_confidence_mean": ai_mean,
-            "ai_confidence_std": ai_std,
-            "ai_confidence_median": ai_median,
-            "human_confidence_mean": human_mean,
-            "human_confidence_std": human_std,
-            "human_confidence_median": human_median,
-        }
-
-    # Exact-text cache, keyed cache[combo_key][sha256_hex(text)] = {"label", "score"}.
-    # A caller looping over a repo's annual timepoints can pass the same dict back in
-    # on each call to skip reclassifying functions/files whose text hasn't changed
-    # since a prior timepoint. Default to a fresh dict when the caller doesn't opt in,
-    # so behavior is unchanged for every existing caller today.
-    cache: dict[str, dict[str, dict]] = (
-        ai_detection_result_cache if ai_detection_result_cache is not None else {}
-    )
-    cache_hits = 0
-    cache_misses = 0
+            "Missing required dependency for AI detection sampling: nb_to_src. "
+            "Please install with 'pip install repo-statistics[ai-sampling]'."
+        )
 
     # Local RNG instance, not the module-level `random` functions: this function may run
     # concurrently across threads/Coiled workers, and mutating global RNG state would be
     # thread-unsafe and would pollute other unrelated code paths' randomness.
-    # `random.Random(None)` seeds from system entropy identically to the module-level
-    # default, so this is a behavior-neutral drop-in when no seed is passed.
     rng = random.Random(ai_detection_sampling_seed)
-
-    def _classify_batch_cached(
-        combo_key: str,
-        texts: list[str],
-        clf: "Pipeline",
-        batch_deadline: Deadline | None = None,
-    ) -> list[dict]:
-        nonlocal cache_hits, cache_misses
-        active_deadline = batch_deadline if batch_deadline is not None else deadline
-        combo_cache = cache.setdefault(combo_key, {})
-        results: list[dict | None] = [None] * len(texts)
-        miss_indices: list[int] = []
-        miss_texts: list[str] = []
-        for i, text in enumerate(texts):
-            text_hash = hashlib.sha256(text.encode()).hexdigest()
-            cached = combo_cache.get(text_hash)
-            if cached is not None:
-                cache_hits += 1
-                results[i] = cached
-            else:
-                cache_misses += 1
-                miss_indices.append(i)
-                miss_texts.append(text)
-
-        # Sorting by length cuts padding; predictions don't depend on batch composition.
-        order = sorted(range(len(miss_texts)), key=lambda j: len(miss_texts[j]))
-        miss_indices = [miss_indices[j] for j in order]
-        miss_texts = [miss_texts[j] for j in order]
-
-        # Chunk inference so the deadline is checked between batches rather than only
-        # before an unbounded whole-sample run.
-        for start in range(0, len(miss_texts), _AI_DETECTION_INFERENCE_BATCH_SIZE):
-            if active_deadline is not None:
-                active_deadline.check()
-            batch_indices = miss_indices[start : start + _AI_DETECTION_INFERENCE_BATCH_SIZE]
-            batch_texts = miss_texts[start : start + _AI_DETECTION_INFERENCE_BATCH_SIZE]
-            outputs = clf(batch_texts, batch_size=_AI_DETECTION_INFERENCE_BATCH_SIZE)
-            for i, text, output in zip(batch_indices, batch_texts, outputs, strict=True):
-                text_hash = hashlib.sha256(text.encode()).hexdigest()
-                scored = {"label": output["label"], "score": output["score"]}
-                combo_cache[text_hash] = scored
-                results[i] = scored
-
-        return cast("list[dict]", results)
-
-    def _compute_new_code_fields(
-        new_code_deadline: Deadline,
-        repo_dir: Path,
-        temp_dir: Path,
-        notebook_scripts: dict[str, Path],
-        clf_models: dict,
-        combo_registry: dict[str, tuple[str, str]],
-        func_combo_keys: list[str],
-        file_combo_keys: list[str],
-    ) -> tuple[dict, list[dict]]:
-        """Score the code added between `new_code_base_commit` and the target commit."""
-        base_commit = cast("str", new_code_base_commit)
-        target_commit = new_code_target_commit or "HEAD"
-
-        # 1. Candidate files: core .py/.ipynb files that gained code since the base.
-        candidates, added_line_counts = _find_new_code_candidates(
-            base_commit, target_commit, repo_dir, new_code_deadline
-        )
-        candidate_rels = sorted(candidates)
-        added_files_count = sum(1 for changed in candidates.values() if changed.is_added)
-        # Notebook numstat counts JSON lines, so notebooks are left out of the line total.
-        added_lines_count = sum(
-            added_line_counts[rel] for rel in candidate_rels if not _is_notebook(rel)
-        )
-
-        # 2. Two samples from the candidates, drawn in this order so a seed reproduces them.
-        # File sample: .py files whose numstat already clears the line floor, plus every
-        # notebook (its JSON numstat can't be compared; the floor is applied to its unit).
-        file_pool = [
-            rel
-            for rel in candidate_rels
-            if _is_notebook(rel) or added_line_counts[rel] >= _AI_DETECTION_MIN_FILE_LINE_COUNT
-        ]
-        file_sample: list[str] = []
-        if file_combo_keys:
-            file_sample = rng.sample(
-                file_pool, min(ai_detection_file_sample_size, len(file_pool))
-            )
-        # Funnel sample: up to K candidate files to parse for changed functions, the same
-        # two-stage funnel as the snapshot.
-        funnel_sample: list[str] = []
-        if func_combo_keys:
-            funnel_sample = rng.sample(
-                candidate_rels, min(_AI_DETECTION_CANDIDATE_FILE_COUNT, len(candidate_rels))
-            )
-
-        # 3. Read each sampled file once, even if it is in both samples.
-        texts, script_paths = _read_new_code_texts(
-            list(dict.fromkeys([*file_sample, *funnel_sample])),
-            temp_dir,
-            notebook_scripts,
-            new_code_deadline,
-        )
-
-        # 4. Which lines of each read file are new since the base commit.
-        added_by_rel = _find_added_lines(
-            texts, candidates, base_commit, target_commit, repo_dir, new_code_deadline
-        )
-
-        # 5. Build the units: whole-file/snippet units, then sampled changed functions.
-        file_units = _build_file_units(file_sample, texts, candidates, added_by_rel)
-        pooled_functions = _pool_changed_functions(
-            funnel_sample,
-            texts,
-            script_paths,
-            added_by_rel,
-            parse_python_source_file,
-            new_code_deadline,
-        )
-        sampled_function_units = rng.sample(
-            pooled_functions, min(ai_detection_function_sample_size, len(pooled_functions))
-        )
-
-        fields: dict[str, Any] = {
-            "ai_detection_new_added_files_count": added_files_count,
-            "ai_detection_new_modified_files_count": len(candidates) - added_files_count,
-            "ai_detection_new_added_lines_count": added_lines_count,
-            "ai_detection_new_file_units_pooled_count": len(file_pool),
-            "ai_detection_new_whole_file_units_scored_count": sum(
-                1 for u in file_units if u["scope"] == "new_file"
-            ),
-            "ai_detection_new_snippet_units_scored_count": sum(
-                1 for u in file_units if u["scope"] == "added_lines"
-            ),
-            "ai_detection_new_candidate_files_sampled_count": len(funnel_sample),
-            "ai_detection_new_functions_pooled_count": len(pooled_functions),
-            "ai_detection_new_functions_sampled_count": len(sampled_function_units),
-        }
-
-        # 6. Score: each combo classifies the units of its own granularity. Rows are
-        # returned rather than written to the sink, so a failure drops them all.
-        rows: list[dict] = []
-        for combo_key in clf_models:
-            base_model, dataset = combo_registry[combo_key]
-            dataset_col = _ai_detection_column_safe(dataset)
-            model_col = _ai_detection_column_safe(base_model)
-            granularity = _AI_DETECTION_DATASET_GRANULARITY[dataset]
-            units = sampled_function_units if granularity == "function" else file_units
-            scored = _classify_batch_cached(
-                combo_key,
-                [unit["text"] for unit in units],
-                clf_models[combo_key],
-                batch_deadline=new_code_deadline,
-            )
-            for stat_name, value in _compute_aggregate_stats(granularity, scored).items():
-                fields[f"ai_detection_new_{dataset_col}_{model_col}_{stat_name}"] = value
-            if ai_detection_unit_scores is not None:
-                rows.extend(
-                    _unit_score_rows(
-                        combo_key, units, scored, new_code_base_commit, new_code_target_commit
-                    )
-                )
-        return fields, rows
-
-    print(
-        "Within compute_ai_detection_metrics..."
-    )  # Debug print to confirm function is being called
-
-    # Resolve HF token: explicit param takes priority over environment variable.
-    # Set in environment so HuggingFace Hub picks it up when loading the model.
-    resolved_token = hf_token or os.environ.get("HF_TOKEN")
-    if resolved_token is not None:
-        os.environ["HF_TOKEN"] = resolved_token
+    sample_functions = "function" in granularities
+    sample_files = "file" in granularities
 
     if isinstance(repo_path, Repo):
         repo = repo_path
@@ -1141,61 +1256,35 @@ def compute_ai_detection_metrics(  # noqa: C901
     try:
         repo_dir = Path(repo.working_dir)
 
-        with TemporaryDirectory() as tmpdir:
-            temp_dir = Path(tmpdir) / "repo"
-            shutil.copytree(repo_dir, temp_dir, ignore=shutil.ignore_patterns(".git"))
-            print("Repository copied to temporary directory for AI detection.")  # Debug print
+        with ExitStack() as stack:
+            tree = converted_tree or stack.enter_context(converted_python_tree(repo_dir))
+            temp_dir = tree.path
+            notebook_scripts = tree.notebook_scripts
+            notebook_script_paths = tree.notebook_script_paths
 
-            conversion = convert_directory(temp_dir, recursive=True, show_progress=False)
-            # Repo-relative notebook path -> its converted script, and the set of those
-            # script paths, so units can be traced back to notebooks.
-            temp_dir_resolved = temp_dir.resolve()
-            notebook_scripts = {
-                src.relative_to(temp_dir_resolved).as_posix(): script
-                for src, script in conversion.converted.items()
-                if src.suffix == ".ipynb"
+            all_core_files = _get_core_python_file_set(temp_dir)
+            vendored_files = {
+                f for f in all_core_files if _in_vendor_dir(f.relative_to(temp_dir).parts[:-1])
             }
-            notebook_script_paths = {
-                script.relative_to(temp_dir_resolved).as_posix()
-                for script in notebook_scripts.values()
-            }
-            print(
-                "Jupyter notebooks converted to Python files for AI detection."
-            )  # Debug print
-
-            core_files = _get_core_python_file_set(temp_dir)
+            core_files = (
+                [f for f in all_core_files if f not in vendored_files]
+                if exclude_vendor_dirs
+                else all_core_files
+            )
             core_files_available_count = len(core_files)
             if not core_files:
-                return _empty_results()
+                return AIDetectionSample(
+                    fields={"ai_detection_vendored_files_count": len(vendored_files)}
+                )
             print(
                 f"Found {len(core_files)} core Python files to analyze for AI detection."
             )  # Debug print
-
-            if loaded_ai_detection_clf_models is None:
-                print(
-                    "No pre-loaded AI detection models provided; loading now (may be slow)..."
-                )
-                clf_models = load_ai_detection_clf_models(combos=ai_detection_model_combos)
-            else:
-                clf_models = loaded_ai_detection_clf_models
-
-            combo_registry = _all_ai_detection_combo_keys()
-            func_combo_keys = [
-                k
-                for k in clf_models
-                if _AI_DETECTION_DATASET_GRANULARITY[combo_registry[k][1]] == "function"
-            ]
-            file_combo_keys = [
-                k
-                for k in clf_models
-                if _AI_DETECTION_DATASET_GRANULARITY[combo_registry[k][1]] == "file"
-            ]
 
             # File-granularity sampling: single-stage, sample N files directly (no
             # parsing needed — the whole file's text is the classification unit).
             file_texts: list[str] = []
             file_text_paths: list[str] = []
-            if file_combo_keys:
+            if sample_files:
                 file_sample_size = min(ai_detection_file_sample_size, len(core_files))
                 sampled_files = rng.sample(core_files, file_sample_size)
                 for f in sampled_files:
@@ -1218,7 +1307,7 @@ def compute_ai_detection_metrics(  # noqa: C901
             function_units: list[tuple[str, str, str]] = []
             candidate_files_sampled_count = 0
             functions_pooled_count = 0
-            if func_combo_keys:
+            if sample_functions:
                 candidate_file_count = min(_AI_DETECTION_CANDIDATE_FILE_COUNT, len(core_files))
                 candidate_files = rng.sample(core_files, candidate_file_count)
                 candidate_files_sampled_count = len(candidate_files)
@@ -1244,8 +1333,7 @@ def compute_ai_detection_metrics(  # noqa: C901
                     ai_detection_function_sample_size, len(pooled_functions)
                 )
                 function_units = rng.sample(pooled_functions, function_sample_size)
-            function_texts = [text for _, _, text in function_units]
-            functions_sampled_count = len(function_texts)
+            functions_sampled_count = len(function_units)
 
             print(
                 f"Sampled {files_sampled_count} files and {functions_sampled_count} "
@@ -1253,22 +1341,20 @@ def compute_ai_detection_metrics(  # noqa: C901
                 f"{functions_pooled_count} functions pooled) for AI detection."
             )  # Debug print
 
-            all_fields: dict = {
+            fields: dict[str, Any] = {
                 "ai_detection_unique_files_checked": (
                     files_sampled_count + candidate_files_sampled_count
                 ),
                 "ai_detection_core_files_available_count": core_files_available_count,
+                "ai_detection_vendored_files_count": len(vendored_files),
                 "ai_detection_files_sampled_count": files_sampled_count,
                 "ai_detection_candidate_files_sampled_count": candidate_files_sampled_count,
                 "ai_detection_functions_pooled_count": functions_pooled_count,
                 "ai_detection_functions_sampled_count": functions_sampled_count,
             }
 
-            # Snapshot units for the per-unit score rows, built only when a sink is given.
-            snapshot_function_unit_rows: list[dict] = []
-            snapshot_file_unit_rows: list[dict] = []
-            if ai_detection_unit_scores is not None:
-                snapshot_function_unit_rows = [
+            snapshot_units = {
+                "function": [
                     _make_unit(
                         text,
                         "snapshot",
@@ -1278,52 +1364,31 @@ def compute_ai_detection_metrics(  # noqa: C901
                         name,
                     )
                     for rel_path, name, text in function_units
-                ]
-                snapshot_file_unit_rows = [
+                ],
+                "file": [
                     _make_unit(
                         text, "snapshot", "file", rel_path, rel_path in notebook_script_paths
                     )
                     for text, rel_path in zip(file_texts, file_text_paths, strict=True)
-                ]
+                ],
+            }
+            snapshot_scores = (
+                unit_scorer("snapshot", snapshot_units, deadline)
+                if unit_scorer is not None
+                else {}
+            )
 
-            for combo_key in clf_models:
-                base_model, dataset = combo_registry[combo_key]
-                dataset_col = _ai_detection_column_safe(dataset)
-                model_col = _ai_detection_column_safe(base_model)
-                granularity = _AI_DETECTION_DATASET_GRANULARITY[dataset]
-                clf = clf_models[combo_key]
-
-                if granularity == "function":
-                    scored = _classify_batch_cached(combo_key, function_texts, clf)
-                    stats = _compute_aggregate_stats("function", scored)
-                    unit_rows = snapshot_function_unit_rows
-                else:
-                    scored = _classify_batch_cached(combo_key, file_texts, clf)
-                    stats = _compute_aggregate_stats("file", scored)
-                    unit_rows = snapshot_file_unit_rows
-
-                for stat_name, value in stats.items():
-                    all_fields[f"ai_detection_{dataset_col}_{model_col}_{stat_name}"] = value
-
-                if ai_detection_unit_scores is not None:
-                    ai_detection_unit_scores.extend(
-                        _unit_score_rows(
-                            combo_key, unit_rows, scored, None, new_code_target_commit
-                        )
-                    )
-
-            all_fields["ai_detection_cache_hits"] = cache_hits
-            all_fields["ai_detection_cache_misses"] = cache_misses
-
-            # New-code scoring runs after the baseline is assembled, so a failure here
+            # New-code sampling runs after the baseline is assembled, so a failure here
             # can only null the new-code fields.
+            new_code_units: dict[str, list[dict]] = {}
+            new_code_scores: dict[str, list[dict]] = {}
             if not compute_new_code_ai_detection:
-                all_fields["ai_detection_new_status"] = "disabled"
-                all_fields["ai_detection_new_elapsed_seconds"] = 0.0
+                fields["ai_detection_new_status"] = "disabled"
+                fields["ai_detection_new_elapsed_seconds"] = 0.0
             elif new_code_base_commit is None:
                 # No earlier year-end: all code is new, so the snapshot columns cover it.
-                all_fields["ai_detection_new_status"] = "first_year"
-                all_fields["ai_detection_new_elapsed_seconds"] = 0.0
+                fields["ai_detection_new_status"] = "first_year"
+                fields["ai_detection_new_elapsed_seconds"] = 0.0
             else:
                 new_code_started = time.monotonic()
                 new_code_budget = ai_detection_new_code_timeout_seconds
@@ -1331,37 +1396,52 @@ def compute_ai_detection_metrics(  # noqa: C901
                     # Stop before the outer deadline can fire on a finished baseline.
                     new_code_budget = min(new_code_budget, deadline.remaining() - 5)
                 new_code_deadline = Deadline(max(new_code_budget, 0))
-                # Fields and unit rows are only merged in once the whole pass succeeds.
+                # Fields and units are only merged in once the whole pass succeeds.
                 try:
-                    new_code_fields, new_code_rows = _compute_new_code_fields(
-                        new_code_deadline,
-                        repo_dir,
-                        temp_dir,
-                        notebook_scripts,
-                        clf_models,
-                        combo_registry,
-                        func_combo_keys,
-                        file_combo_keys,
+                    new_code_fields, new_file_units, new_function_units = (
+                        _sample_new_code_units(
+                            rng,
+                            new_code_base_commit,
+                            new_code_target_commit or "HEAD",
+                            repo_dir,
+                            temp_dir,
+                            notebook_scripts,
+                            sample_functions,
+                            sample_files,
+                            ai_detection_function_sample_size,
+                            ai_detection_file_sample_size,
+                            exclude_vendor_dirs,
+                            new_code_deadline,
+                        )
                     )
-                    all_fields.update(new_code_fields)
-                    all_fields["ai_detection_new_status"] = "ok"
-                    all_fields["ai_detection_new_base_commit_hash"] = new_code_base_commit
-                    if ai_detection_unit_scores is not None:
-                        ai_detection_unit_scores.extend(new_code_rows)
+                    units = {"function": new_function_units, "file": new_file_units}
+                    scores = (
+                        unit_scorer("new_code", units, new_code_deadline)
+                        if unit_scorer is not None
+                        else {}
+                    )
+                    fields.update(new_code_fields)
+                    fields["ai_detection_new_status"] = "ok"
+                    fields["ai_detection_new_base_commit_hash"] = new_code_base_commit
+                    new_code_units, new_code_scores = units, scores
                 except (AnalysisTimeoutError, subprocess.TimeoutExpired):
-                    all_fields["ai_detection_new_status"] = "timeout"
+                    fields["ai_detection_new_status"] = "timeout"
                 except Exception as e:
                     print(f"Error during new-code AI detection: {e}")
                     import traceback
 
                     print(traceback.format_exc())
-                    all_fields["ai_detection_new_status"] = "error"
-                all_fields["ai_detection_new_elapsed_seconds"] = (
-                    time.monotonic() - new_code_started
-                )
+                    fields["ai_detection_new_status"] = "error"
+                fields["ai_detection_new_elapsed_seconds"] = time.monotonic() - new_code_started
 
-            print("Computed AI detection statistics for sampled functions/files.")  # Debug
-            return AIDetectionResults(**all_fields)
+            return AIDetectionSample(
+                fields=fields,
+                sampled=True,
+                snapshot_units=snapshot_units,
+                new_code_units=new_code_units,
+                snapshot_scores=snapshot_scores,
+                new_code_scores=new_code_scores,
+            )
 
     except AnalysisTimeoutError:
         raise
@@ -1372,7 +1452,207 @@ def compute_ai_detection_metrics(  # noqa: C901
 
         print(traceback.format_exc())
 
-        return _empty_results()
+        return AIDetectionSample(fields={})
+
+
+def compute_ai_detection_metrics(  # noqa: C901
+    repo_path: str | Path | Repo,
+    ai_detection_model_combos: "str | list[str] | None" = None,
+    loaded_ai_detection_clf_models: "dict | None" = None,
+    hf_token: str | None = None,
+    ai_detection_result_cache: dict[str, dict[str, dict]] | None = None,
+    # Controls reproducibility of the stratified-random sampling, not persistence of RNG
+    # state across calls: same seed + same candidate file/function population at call
+    # time -> same sample. A different population (files added/removed/changed between
+    # timepoints) can still yield a different sample with the same seed -- expected, not
+    # a bug, since the sample is drawn from a different population. Default None keeps
+    # today's nondeterministic (fresh-entropy-per-call) behavior unchanged.
+    ai_detection_sampling_seed: int | None = None,
+    # N -- how many functions/files, respectively, to sample per repo-year for
+    # function-granularity vs file-granularity combos.
+    ai_detection_function_sample_size: int = 50,
+    ai_detection_file_sample_size: int = 20,
+    deadline: Deadline | None = None,
+    compute_new_code_ai_detection: bool = True,
+    ai_detection_new_code_timeout_seconds: float = 60.0,
+    # Sink for one row per scored unit and model; the caller passes a fresh list per call.
+    ai_detection_unit_scores: list[dict] | None = None,
+    new_code_base_commit: str | None = None,
+    new_code_target_commit: str | None = None,
+    exclude_vendor_dirs: bool = True,
+    converted_tree: ConvertedPythonTree | None = None,
+) -> DataClassJsonMixin:
+    """Sample and score in-process: `sample_ai_detection_units` plus inline inference."""
+    if ai_detection_model_combos is None:
+        ai_detection_model_combos = list(DEFAULT_AI_DETECTION_MODEL_COMBOS)
+
+    try:
+        from sci_soft_models.ai_detection_clf import (  # type: ignore[import-untyped]
+            load_ai_detection_clf_models,  # type: ignore[misc]
+            resolve_ai_detection_model_combos,
+        )
+    except ImportError as e:
+        raise ImportError(
+            f"Missing required dependency for AI detection: {e.name}. "
+            "Please install with 'pip install repo-statistics[ai]' to use this feature."
+        ) from e
+
+    print(
+        "Within compute_ai_detection_metrics..."
+    )  # Debug print to confirm function is being called
+
+    # Resolve HF token: explicit param takes priority over environment variable.
+    # Set in environment so HuggingFace Hub picks it up when loading the model.
+    resolved_token = hf_token or os.environ.get("HF_TOKEN")
+    if resolved_token is not None:
+        os.environ["HF_TOKEN"] = resolved_token
+
+    combo_granularity = ai_detection_combo_granularities(
+        loaded_ai_detection_clf_models
+        if loaded_ai_detection_clf_models is not None
+        else resolve_ai_detection_model_combos(ai_detection_model_combos)
+    )
+
+    # Exact-text cache, keyed cache[combo_key][sha256_hex(text)] = {"label", "score"}.
+    # A caller looping over a repo's annual timepoints can pass the same dict back in
+    # on each call to skip reclassifying functions/files whose text hasn't changed
+    # since a prior timepoint.
+    cache: dict[str, dict[str, dict]] = (
+        ai_detection_result_cache if ai_detection_result_cache is not None else {}
+    )
+    # Hits and misses count snapshot scoring only.
+    cache_counts = {"hits": 0, "misses": 0}
+    clf_models = loaded_ai_detection_clf_models
+
+    def _score_units(
+        scope: str, units_by_granularity: dict[str, list[dict]], score_deadline: Deadline | None
+    ) -> dict[str, list[dict]]:
+        nonlocal clf_models
+        if clf_models is None:
+            print("No pre-loaded AI detection models provided; loading now (may be slow)...")
+            clf_models = load_ai_detection_clf_models(combos=ai_detection_model_combos)
+        scores: dict[str, list[dict]] = {}
+        for combo_key in clf_models:
+            units = units_by_granularity[combo_granularity[combo_key]]
+            scored, hits, misses = _classify_batch_cached(
+                clf_models[combo_key],
+                [unit["text"] for unit in units],
+                cache.setdefault(combo_key, {}),
+                score_deadline,
+            )
+            if scope == "snapshot":
+                cache_counts["hits"] += hits
+                cache_counts["misses"] += misses
+            scores[combo_key] = scored
+        return scores
+
+    sample = sample_ai_detection_units(
+        repo_path,
+        set(combo_granularity.values()),
+        ai_detection_sampling_seed=ai_detection_sampling_seed,
+        ai_detection_function_sample_size=ai_detection_function_sample_size,
+        ai_detection_file_sample_size=ai_detection_file_sample_size,
+        deadline=deadline,
+        compute_new_code_ai_detection=compute_new_code_ai_detection,
+        ai_detection_new_code_timeout_seconds=ai_detection_new_code_timeout_seconds,
+        new_code_base_commit=new_code_base_commit,
+        new_code_target_commit=new_code_target_commit,
+        exclude_vendor_dirs=exclude_vendor_dirs,
+        unit_scorer=_score_units,
+        converted_tree=converted_tree,
+    )
+    if not sample.sampled:
+        return AIDetectionResults(**sample.fields)
+
+    all_fields = dict(sample.fields)
+    all_fields.update(aggregate_ai_detection_fields("ai_detection_", sample.snapshot_scores))
+    all_fields["ai_detection_cache_hits"] = cache_counts["hits"]
+    all_fields["ai_detection_cache_misses"] = cache_counts["misses"]
+    if all_fields.get("ai_detection_new_status") == "ok":
+        all_fields.update(
+            aggregate_ai_detection_fields("ai_detection_new_", sample.new_code_scores)
+        )
+
+    if ai_detection_unit_scores is not None:
+        for combo_key, scored in sample.snapshot_scores.items():
+            ai_detection_unit_scores.extend(
+                _unit_score_rows(
+                    combo_key,
+                    sample.snapshot_units[combo_granularity[combo_key]],
+                    scored,
+                    None,
+                    new_code_target_commit,
+                )
+            )
+        for combo_key, scored in sample.new_code_scores.items():
+            ai_detection_unit_scores.extend(
+                _unit_score_rows(
+                    combo_key,
+                    sample.new_code_units[combo_granularity[combo_key]],
+                    scored,
+                    new_code_base_commit,
+                    new_code_target_commit,
+                )
+            )
+
+    print("Computed AI detection statistics for sampled functions/files.")  # Debug
+    return AIDetectionResults(**all_fields)
+
+
+def sample_ai_detection_metrics(
+    repo_path: str | Path | Repo,
+    ai_detection_model_combos: "str | list[str] | None" = None,
+    ai_detection_sampling_seed: int | None = None,
+    ai_detection_function_sample_size: int = 50,
+    ai_detection_file_sample_size: int = 20,
+    deadline: Deadline | None = None,
+    compute_new_code_ai_detection: bool = True,
+    ai_detection_new_code_timeout_seconds: float = 60.0,
+    # Sink for one unit row per sampled unit (the per-unit score row minus model and score).
+    ai_detection_unit_manifest: list[dict] | None = None,
+    # unit_hash -> text, for units not already present.
+    ai_detection_unit_texts: dict[str, str] | None = None,
+    new_code_base_commit: str | None = None,
+    new_code_target_commit: str | None = None,
+    exclude_vendor_dirs: bool = True,
+    converted_tree: ConvertedPythonTree | None = None,
+) -> DataClassJsonMixin:
+    """Sample without models; score columns stay null. Needs explicit combo keys."""
+    if ai_detection_model_combos is None:
+        ai_detection_model_combos = list(DEFAULT_AI_DETECTION_MODEL_COMBOS)
+    if isinstance(ai_detection_model_combos, str):
+        ai_detection_model_combos = [ai_detection_model_combos]
+    granularities = set(ai_detection_combo_granularities(ai_detection_model_combos).values())
+
+    sample = sample_ai_detection_units(
+        repo_path,
+        granularities,
+        ai_detection_sampling_seed=ai_detection_sampling_seed,
+        ai_detection_function_sample_size=ai_detection_function_sample_size,
+        ai_detection_file_sample_size=ai_detection_file_sample_size,
+        deadline=deadline,
+        compute_new_code_ai_detection=compute_new_code_ai_detection,
+        ai_detection_new_code_timeout_seconds=ai_detection_new_code_timeout_seconds,
+        new_code_base_commit=new_code_base_commit,
+        new_code_target_commit=new_code_target_commit,
+        exclude_vendor_dirs=exclude_vendor_dirs,
+        converted_tree=converted_tree,
+    )
+
+    snapshot_units = [u for units in sample.snapshot_units.values() for u in units]
+    new_code_units = [u for units in sample.new_code_units.values() for u in units]
+    if ai_detection_unit_manifest is not None:
+        ai_detection_unit_manifest.extend(
+            _unit_manifest_rows(snapshot_units, None, new_code_target_commit)
+        )
+        ai_detection_unit_manifest.extend(
+            _unit_manifest_rows(new_code_units, new_code_base_commit, new_code_target_commit)
+        )
+    if ai_detection_unit_texts is not None:
+        for unit in [*snapshot_units, *new_code_units]:
+            ai_detection_unit_texts.setdefault(unit["unit_hash"], unit["text"])
+
+    return AIDetectionResults(**sample.fields)
 
 
 ###############################################################################

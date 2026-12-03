@@ -33,6 +33,7 @@ dependencies = [
   "gh-tokens-loader>=0.1.2,<1",
   "ghapi>=1,<2",
   "numpy>=1,<3",
+  "packaging>=24",
   "scipy>=1,<2",
   "polars>=1,<2",
   "pygount>=3,<4",
@@ -54,6 +55,18 @@ dev = [
 coiled = [
   "coiled>=1,<2",
 ]
+imports = [
+  "pyeil>=0.5.1,<1",
+]
+# Matches the ruff pinned in prek.toml.
+security = [
+  "ruff==0.15.0",
+]
+# AI-detection sampling only, without models or torch.
+ai-sampling = [
+  "py-ascii-tree>=0.2,<1",
+  "py-nb-to-src>=0.3",
+]
 ai = [
   "sci-soft-models @ git+ssh://git@github.com/WeberLab-UW/sci-soft-models.git@ai-detection",
   "transformers>=4,<5",
@@ -71,7 +84,9 @@ Documentation = "https://evamaxfield.github.io/repo-statistics"
 # example
 # rs-graph-prelinked-dataset-ingestion = "rs_graph.bin.prelinked_dataset_ingestion:main"
 # https://peps.python.org/pep-0621/#entry-points
-# [project.entry-points."console_scripts"]
+[project.entry-points."console_scripts"]
+repo-statistics-freeze-osv-pypi = "repo_statistics.bin.freeze_osv_pypi_dump:main"
+repo-statistics-build-release-dates = "repo_statistics.bin.build_pypi_release_dates:main"
 
 # build settings
 # https://setuptools.pypa.io/en/latest/userguide/pyproject_config.html

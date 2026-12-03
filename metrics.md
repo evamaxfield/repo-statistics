@@ -295,6 +295,7 @@ Every dataset now produces the same shape of aggregate stats over its N-sample â
 | Metric | Description |
 |--------|-------------|
 | `ai_detection_core_files_available_count` | Total core-Python files found in the repo checkout at this datetime |
+| `ai_detection_vendored_files_count` | Core-Python files under a vendored directory (`VENDOR_DIR_NAMES`); they are left out of the sample unless `ai_detection_exclude_vendor_dirs` is off (default on) |
 | `ai_detection_files_sampled_count` | Files actually sampled for file-granularity combos (up to 20) |
 | `ai_detection_candidate_files_sampled_count` | Candidate files drawn for the function-sampling funnel (up to 100) |
 | `ai_detection_functions_pooled_count` | Functions pooled from AST-parsing the candidate files |

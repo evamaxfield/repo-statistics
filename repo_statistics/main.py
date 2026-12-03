@@ -5,8 +5,10 @@ import os
 import signal
 import subprocess
 import tempfile
+import time
 import traceback
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import date, datetime
 from itertools import cycle
@@ -28,9 +30,12 @@ from . import (
     complexity,
     contribution_types,
     contributors,
+    dependencies,
     documentation,
     identities,
+    imports,
     platform,
+    security,
     source,
     static_analysis,
     timeseries,
@@ -72,6 +77,117 @@ class TrackedErrorResult(DataClassJsonMixin):
 
 def _human_prefixed(metrics: dict[str, Any]) -> dict[str, Any]:
     return {f"human_{key}": value for key, value in metrics.items()}
+
+
+def _open_converted_tree(
+    stack: ExitStack, worktree_repo: Repo
+) -> "ai_detection.ConvertedPythonTree | None":
+    """Enter a converted copy of the worktree, or None (notebooks then go unscanned)."""
+    try:
+        return stack.enter_context(
+            ai_detection.converted_python_tree(Path(worktree_repo.working_dir))
+        )
+    except Exception as e:
+        log.warning(f"Notebook conversion failed; scanning the worktree instead: {e}")
+        return None
+
+
+def _compute_extra_arms(
+    worktree_repo: Repo,
+    target_hex: str,
+    converted_tree: "ai_detection.ConvertedPythonTree | None",
+    deadline: utils.Deadline | None,
+    timeout_seconds: float,
+    compute_import_metrics: bool,
+    compute_dependency_metrics: bool,
+    compute_secret_metrics: bool,
+    compute_sast_metrics: bool,
+    compute_ml_pattern_metrics: bool,
+    import_cache: dict | None,
+    imports_sink: list[dict] | None,
+    dependencies_sink: list[dict] | None,
+    dependencies_db_path: str | Path | None,
+    security_findings_sink: list[dict] | None,
+    secret_fingerprint_key: bytes | None,
+    install_git_pkgs_if_missing: bool,
+    install_gitleaks_if_missing: bool,
+) -> dict[str, Any]:
+    """Run imports, dependency list, secrets, SAST and ML pass on one shared budget.
+
+    Each arm reports a timeout status rather than raising, and each gets its own
+    `*_elapsed_seconds` column, timed here so timeouts and failures count too.
+    """
+    budget = timeout_seconds
+    if deadline is not None:
+        # Stop before the outer deadline can fire on a finished baseline.
+        budget = min(budget, deadline.remaining() - 5)
+    arms_deadline = utils.Deadline(max(budget, 0))
+    started = time.monotonic()
+    scan_root: Repo | Path = converted_tree.path if converted_tree else worktree_repo
+    notebook_script_paths = converted_tree.notebook_script_paths if converted_tree else None
+
+    metrics: dict[str, Any] = {}
+
+    def _timed(elapsed_key: str, compute: Callable[[], DataClassJsonMixin]) -> None:
+        arm_started = time.monotonic()
+        metrics.update(compute().to_dict())
+        metrics[elapsed_key] = time.monotonic() - arm_started
+
+    if compute_import_metrics:
+        _timed(
+            "imports_elapsed_seconds",
+            lambda: imports.compute_import_metrics(
+                scan_root,
+                target_commit_hash=target_hex,
+                notebook_script_paths=notebook_script_paths,
+                import_cache=import_cache,
+                imports_sink=imports_sink,
+                deadline=arms_deadline,
+            ),
+        )
+    if compute_dependency_metrics:
+        _timed(
+            "sec_dep_list_elapsed_seconds",
+            lambda: dependencies.list_dependencies_at_commit(
+                worktree_repo,
+                target_hex,
+                install_git_pkgs_if_missing=install_git_pkgs_if_missing,
+                db_path=dependencies_db_path,
+                deadline=arms_deadline,
+                dependencies_sink=dependencies_sink,
+            ),
+        )
+    if compute_secret_metrics:
+        _timed(
+            "sec_secret_snapshot_elapsed_seconds",
+            lambda: security.scan_secrets_snapshot(
+                worktree_repo,
+                fingerprint_key=secret_fingerprint_key,
+                install_gitleaks_if_missing=install_gitleaks_if_missing,
+                deadline=arms_deadline,
+                findings_sink=security_findings_sink,
+            ),
+        )
+    if compute_sast_metrics:
+        _timed(
+            "sec_sast_elapsed_seconds",
+            lambda: security.scan_sast_ruff(
+                worktree_repo, deadline=arms_deadline, findings_sink=security_findings_sink
+            ),
+        )
+    if compute_ml_pattern_metrics:
+        _timed(
+            "sec_ml_elapsed_seconds",
+            lambda: security.scan_ml_patterns(
+                scan_root,
+                notebook_script_paths=notebook_script_paths,
+                deadline=arms_deadline,
+                findings_sink=security_findings_sink,
+            ),
+        )
+
+    metrics["extra_arms_elapsed_seconds"] = time.monotonic() - started
+    return metrics
 
 
 def _analyze_repository(  # noqa: C901
@@ -116,6 +232,29 @@ def _analyze_repository(  # noqa: C901
     compute_new_code_ai_detection: bool = True,
     ai_detection_new_code_timeout_seconds: float = 60.0,
     ai_detection_unit_scores: list[dict] | None = None,
+    # "sample_only" draws the same units without models: `ai_detection_unit_scores` gets
+    # unit rows without model or score, `ai_detection_unit_texts` gets the texts.
+    ai_detection_mode: Literal["inline", "sample_only"] = "inline",
+    ai_detection_unit_texts: dict[str, str] | None = None,
+    ai_detection_exclude_vendor_dirs: bool = True,
+    # Opt-in arms, run after every other family on one shared budget (see _compute_extra_arms).
+    compute_import_metrics: bool = False,
+    compute_dependency_metrics: bool = False,
+    compute_secret_metrics: bool = False,
+    compute_sast_metrics: bool = False,
+    compute_ml_pattern_metrics: bool = False,
+    extra_arms_timeout_seconds: float = 120.0,
+    # Content-hash cache of raw imports; pass the same dict across a repo's years.
+    import_cache: dict | None = None,
+    imports_sink: list[dict] | None = None,
+    dependencies_sink: list[dict] | None = None,
+    # git-pkgs database shared with `dependencies.harvest_dependency_history`.
+    dependencies_db_path: str | Path | None = None,
+    security_findings_sink: list[dict] | None = None,
+    # None keeps gitleaks output redacted and the fingerprint column null.
+    secret_fingerprint_key: bytes | None = None,
+    install_git_pkgs_if_missing: bool = False,
+    install_gitleaks_if_missing: bool = False,
     hf_token: str | None = None,
     install_complexity_if_missing: bool = False,
     deadline: utils.Deadline | None = None,
@@ -382,8 +521,19 @@ def _analyze_repository(  # noqa: C901
                 datetime_col=datetime_col,
             )
 
+    any_extra_arm = (
+        compute_import_metrics
+        or compute_dependency_metrics
+        or compute_secret_metrics
+        or compute_sast_metrics
+        or compute_ml_pattern_metrics
+    )
+
     _check_deadline()
-    with utils.worktree_at_commit(parsed_repo.repo, target_hex) as worktree_repo:
+    with (
+        utils.worktree_at_commit(parsed_repo.repo, target_hex) as worktree_repo,
+        ExitStack() as tree_stack,
+    ):
         # Compute repo linter metrics
         if compute_repo_linter_metrics:
             log.debug("Computing repo linter metrics")
@@ -437,26 +587,52 @@ def _analyze_repository(  # noqa: C901
 
             all_metrics.update(static_analysis_results.to_dict())
 
+        # Imports and the ML pass share AI detection's converted copy, so notebooks count.
+        converted_tree = None
+        if compute_import_metrics or compute_ml_pattern_metrics:
+            _check_deadline()
+            converted_tree = _open_converted_tree(tree_stack, worktree_repo)
+
         # Compute AI detection metrics
         if compute_ai_detection_metrics:
             log.debug("Computing AI detection metrics")
             _check_deadline()
-            ai_detection_results = ai_detection.compute_ai_detection_metrics(
-                repo_path=worktree_repo,
-                ai_detection_model_combos=ai_detection_model_combos,
-                loaded_ai_detection_clf_models=loaded_ai_detection_clf_models,
-                ai_detection_result_cache=ai_detection_result_cache,
-                ai_detection_sampling_seed=ai_detection_sampling_seed,
-                ai_detection_function_sample_size=ai_detection_function_sample_size,
-                ai_detection_file_sample_size=ai_detection_file_sample_size,
-                hf_token=hf_token,
-                deadline=deadline,
-                compute_new_code_ai_detection=compute_new_code_ai_detection,
-                ai_detection_new_code_timeout_seconds=ai_detection_new_code_timeout_seconds,
-                ai_detection_unit_scores=ai_detection_unit_scores,
-                new_code_base_commit=new_code_base_commit,
-                new_code_target_commit=target_hex,
-            )
+            if ai_detection_mode == "sample_only":
+                ai_detection_results = ai_detection.sample_ai_detection_metrics(
+                    repo_path=worktree_repo,
+                    ai_detection_model_combos=ai_detection_model_combos,
+                    ai_detection_sampling_seed=ai_detection_sampling_seed,
+                    ai_detection_function_sample_size=ai_detection_function_sample_size,
+                    ai_detection_file_sample_size=ai_detection_file_sample_size,
+                    deadline=deadline,
+                    compute_new_code_ai_detection=compute_new_code_ai_detection,
+                    ai_detection_new_code_timeout_seconds=ai_detection_new_code_timeout_seconds,
+                    ai_detection_unit_manifest=ai_detection_unit_scores,
+                    ai_detection_unit_texts=ai_detection_unit_texts,
+                    new_code_base_commit=new_code_base_commit,
+                    new_code_target_commit=target_hex,
+                    exclude_vendor_dirs=ai_detection_exclude_vendor_dirs,
+                    converted_tree=converted_tree,
+                )
+            else:
+                ai_detection_results = ai_detection.compute_ai_detection_metrics(
+                    repo_path=worktree_repo,
+                    ai_detection_model_combos=ai_detection_model_combos,
+                    loaded_ai_detection_clf_models=loaded_ai_detection_clf_models,
+                    ai_detection_result_cache=ai_detection_result_cache,
+                    ai_detection_sampling_seed=ai_detection_sampling_seed,
+                    ai_detection_function_sample_size=ai_detection_function_sample_size,
+                    ai_detection_file_sample_size=ai_detection_file_sample_size,
+                    hf_token=hf_token,
+                    deadline=deadline,
+                    compute_new_code_ai_detection=compute_new_code_ai_detection,
+                    ai_detection_new_code_timeout_seconds=ai_detection_new_code_timeout_seconds,
+                    ai_detection_unit_scores=ai_detection_unit_scores,
+                    new_code_base_commit=new_code_base_commit,
+                    new_code_target_commit=target_hex,
+                    exclude_vendor_dirs=ai_detection_exclude_vendor_dirs,
+                    converted_tree=converted_tree,
+                )
 
             all_metrics.update(ai_detection_results.to_dict())
 
@@ -479,6 +655,32 @@ def _analyze_repository(  # noqa: C901
                 deadline=deadline,
             )
             all_metrics.update(python_doc_results.to_dict())
+
+        if any_extra_arm:
+            log.debug("Computing import, dependency and security metrics")
+            _check_deadline()
+            all_metrics.update(
+                _compute_extra_arms(
+                    worktree_repo=worktree_repo,
+                    target_hex=target_hex,
+                    converted_tree=converted_tree,
+                    deadline=deadline,
+                    timeout_seconds=extra_arms_timeout_seconds,
+                    compute_import_metrics=compute_import_metrics,
+                    compute_dependency_metrics=compute_dependency_metrics,
+                    compute_secret_metrics=compute_secret_metrics,
+                    compute_sast_metrics=compute_sast_metrics,
+                    compute_ml_pattern_metrics=compute_ml_pattern_metrics,
+                    import_cache=import_cache,
+                    imports_sink=imports_sink,
+                    dependencies_sink=dependencies_sink,
+                    dependencies_db_path=dependencies_db_path,
+                    security_findings_sink=security_findings_sink,
+                    secret_fingerprint_key=secret_fingerprint_key,
+                    install_git_pkgs_if_missing=install_git_pkgs_if_missing,
+                    install_gitleaks_if_missing=install_gitleaks_if_missing,
+                )
+            )
 
     # Compute platform metrics
     if compute_platform_metrics:
@@ -582,6 +784,29 @@ def analyze_repository(
     compute_new_code_ai_detection: bool = True,
     ai_detection_new_code_timeout_seconds: float = 60.0,
     ai_detection_unit_scores: list[dict] | None = None,
+    # "sample_only" draws the same units without models: `ai_detection_unit_scores` gets
+    # unit rows without model or score, `ai_detection_unit_texts` gets the texts.
+    ai_detection_mode: Literal["inline", "sample_only"] = "inline",
+    ai_detection_unit_texts: dict[str, str] | None = None,
+    ai_detection_exclude_vendor_dirs: bool = True,
+    # Opt-in arms, run after every other family on one shared budget (see _compute_extra_arms).
+    compute_import_metrics: bool = False,
+    compute_dependency_metrics: bool = False,
+    compute_secret_metrics: bool = False,
+    compute_sast_metrics: bool = False,
+    compute_ml_pattern_metrics: bool = False,
+    extra_arms_timeout_seconds: float = 120.0,
+    # Content-hash cache of raw imports; pass the same dict across a repo's years.
+    import_cache: dict | None = None,
+    imports_sink: list[dict] | None = None,
+    dependencies_sink: list[dict] | None = None,
+    # git-pkgs database shared with `dependencies.harvest_dependency_history`.
+    dependencies_db_path: str | Path | None = None,
+    security_findings_sink: list[dict] | None = None,
+    # None keeps gitleaks output redacted and the fingerprint column null.
+    secret_fingerprint_key: bytes | None = None,
+    install_git_pkgs_if_missing: bool = False,
+    install_gitleaks_if_missing: bool = False,
     hf_token: str | None = None,
     clone_timeout_seconds: int = 60,
     analyze_timeout_seconds: int = 600,
@@ -666,6 +891,23 @@ def analyze_repository(
                     compute_new_code_ai_detection=compute_new_code_ai_detection,
                     ai_detection_new_code_timeout_seconds=ai_detection_new_code_timeout_seconds,
                     ai_detection_unit_scores=ai_detection_unit_scores,
+                    ai_detection_mode=ai_detection_mode,
+                    ai_detection_unit_texts=ai_detection_unit_texts,
+                    ai_detection_exclude_vendor_dirs=ai_detection_exclude_vendor_dirs,
+                    compute_import_metrics=compute_import_metrics,
+                    compute_dependency_metrics=compute_dependency_metrics,
+                    compute_secret_metrics=compute_secret_metrics,
+                    compute_sast_metrics=compute_sast_metrics,
+                    compute_ml_pattern_metrics=compute_ml_pattern_metrics,
+                    extra_arms_timeout_seconds=extra_arms_timeout_seconds,
+                    import_cache=import_cache,
+                    imports_sink=imports_sink,
+                    dependencies_sink=dependencies_sink,
+                    dependencies_db_path=dependencies_db_path,
+                    security_findings_sink=security_findings_sink,
+                    secret_fingerprint_key=secret_fingerprint_key,
+                    install_git_pkgs_if_missing=install_git_pkgs_if_missing,
+                    install_gitleaks_if_missing=install_gitleaks_if_missing,
                     hf_token=hf_token,
                     install_complexity_if_missing=install_complexity_if_missing,
                 )
@@ -713,6 +955,23 @@ def analyze_repository(
                 compute_new_code_ai_detection=compute_new_code_ai_detection,
                 ai_detection_new_code_timeout_seconds=ai_detection_new_code_timeout_seconds,
                 ai_detection_unit_scores=ai_detection_unit_scores,
+                ai_detection_mode=ai_detection_mode,
+                ai_detection_unit_texts=ai_detection_unit_texts,
+                ai_detection_exclude_vendor_dirs=ai_detection_exclude_vendor_dirs,
+                compute_import_metrics=compute_import_metrics,
+                compute_dependency_metrics=compute_dependency_metrics,
+                compute_secret_metrics=compute_secret_metrics,
+                compute_sast_metrics=compute_sast_metrics,
+                compute_ml_pattern_metrics=compute_ml_pattern_metrics,
+                extra_arms_timeout_seconds=extra_arms_timeout_seconds,
+                import_cache=import_cache,
+                imports_sink=imports_sink,
+                dependencies_sink=dependencies_sink,
+                dependencies_db_path=dependencies_db_path,
+                security_findings_sink=security_findings_sink,
+                secret_fingerprint_key=secret_fingerprint_key,
+                install_git_pkgs_if_missing=install_git_pkgs_if_missing,
+                install_gitleaks_if_missing=install_gitleaks_if_missing,
                 install_complexity_if_missing=install_complexity_if_missing,
             )
         except Exception as e:
