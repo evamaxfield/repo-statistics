@@ -363,7 +363,7 @@ Two optional side outputs on `analyze_repository()`:
 
 ## 18. Imports
 
-Computed by default (`compute_import_metrics`). pyeil extracts the top-level imports of every `.py` file at the analysis end datetime, notebooks included (read from their converted scripts). A content-hash cache (`import_cache`) can be passed across a repo's years so unchanged files are not re-parsed. Notebooks are only covered when `py-nb-to-src` (the `code-sampling` extra) is installed; otherwise the plain `.py` files are scanned.
+Computed by default (`compute_import_metrics`). pyeil extracts the top-level imports of every `.py` file at the analysis end datetime, notebooks included (read from their converted scripts). A content-hash cache (`import_cache`) can be passed across a repo's years so unchanged files are not re-parsed. If notebook conversion fails for a repo-year, the plain `.py` files are scanned instead.
 
 | Metric | Description |
 |--------|-------------|

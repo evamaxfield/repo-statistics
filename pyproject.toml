@@ -45,6 +45,8 @@ dependencies = [
   "pyeil>=0.5.1,<1",
   # The SAST scan's ruff; matches the ruff pinned in prek.toml.
   "ruff==0.15.0",
+  # Converts notebooks to scripts so sampling, imports and the ML pass cover them.
+  "py-nb-to-src>=0.3",
 ]
 
 # extra dependencies
@@ -59,16 +61,10 @@ dev = [
 coiled = [
   "coiled>=1,<2",
 ]
-# Code sampling without the AI-detection models (no torch).
-code-sampling = [
-  "py-ascii-tree>=0.2,<1",
-  "py-nb-to-src>=0.3",
-]
 ai = [
   "sci-soft-models @ git+ssh://git@github.com/WeberLab-UW/sci-soft-models.git@ai-detection",
   "transformers>=4,<5",
   "py-ascii-tree>=0.2,<1",
-  "py-nb-to-src>=0.3",
 ]
 
 [project.urls]

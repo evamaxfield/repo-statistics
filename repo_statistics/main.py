@@ -93,7 +93,7 @@ def _check_code_sample_args(
 def _open_converted_tree(
     stack: ExitStack, worktree_repo: Repo
 ) -> code_sampling.ConvertedPythonTree | None:
-    """Enter a converted copy of the worktree, or None (notebooks then go unscanned)."""
+    """Enter a converted copy of the worktree, or None if conversion fails."""
     try:
         return stack.enter_context(
             code_sampling.converted_python_tree(Path(worktree_repo.working_dir))

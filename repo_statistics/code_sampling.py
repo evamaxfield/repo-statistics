@@ -33,12 +33,12 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from fnmatch import fnmatch
-from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
 
 from git import Repo
+from nb_to_src import convert_directory
 
 from .utils import AnalysisTimeoutError, Deadline, checked_subprocess_timeout
 from .vendor import in_vendor_dir
@@ -185,14 +185,6 @@ class ConvertedPythonTree:
 @contextmanager
 def converted_python_tree(repo_dir: Path) -> Generator[ConvertedPythonTree]:
     """Yield a temporary converted copy of `repo_dir`; removed on exit."""
-    try:
-        from nb_to_src import convert_directory
-    except ImportError as e:
-        raise ImportError(
-            f"Missing required dependency for notebook conversion: {e.name}. "
-            "Please install with 'pip install repo-statistics[code-sampling]'."
-        ) from e
-
     with TemporaryDirectory() as tmpdir:
         temp_dir = Path(tmpdir) / "repo"
         shutil.copytree(repo_dir, temp_dir, ignore=shutil.ignore_patterns(".git"))
@@ -859,12 +851,6 @@ def sample_code(  # noqa: C901
     passes `score_units` so each scope is scored right after it is drawn, inside the same
     deadline: the snapshot under `deadline`, new code under its own budget.
     """
-    if find_spec("nb_to_src") is None:
-        raise ImportError(
-            "Missing required dependency for code sampling: nb_to_src. "
-            "Please install with 'pip install repo-statistics[code-sampling]'."
-        )
-
     # A local RNG: this runs concurrently across threads, and global state would leak.
     rng = random.Random(seed)
     sample_functions = "function" in granularities
