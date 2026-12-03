@@ -18,6 +18,14 @@ that could have been installed, and how the version was found (`version_source`)
 Without a usable change history, the package is anchored at the first year-end it appears
 (`anchor_precision="year"`). Non-PyPI dependencies get an unresolved row so coverage stays
 visible.
+
+This runs after `analyze_repository()`, over a batch of repos, rather than inside it:
+- every repo is inferred against the same frozen release-date table, so results don't
+  depend on when a repo was processed;
+- each package is fetched from PyPI once per batch (`repo-statistics-build-release-dates`),
+  not once per repo;
+- changing an inference rule only means rerunning this step, not reprocessing the repos;
+- the set of packages to fetch is only known once every repo has been processed.
 """
 
 from collections import defaultdict

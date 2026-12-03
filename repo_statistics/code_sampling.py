@@ -236,12 +236,15 @@ class CodeUnit:
     unit_hash: str = field(init=False)
 
     def __post_init__(self) -> None:
+        """Hash the text and default the line count."""
         self.unit_hash = hashlib.sha256(self.text.encode()).hexdigest()[:16]
         if self.line_count is None:
             self.line_count = len(self.text.splitlines())
 
-    def manifest_row(self, base_commit_hash: str | None, target_commit_hash: str | None) -> dict:
-        """The unit's metadata row (everything but the text)."""
+    def manifest_row(
+        self, base_commit_hash: str | None, target_commit_hash: str | None
+    ) -> dict:
+        """Return the unit's metadata row (everything but the text)."""
         return {
             "scope": self.scope,
             "unit_type": self.unit_type,
@@ -463,7 +466,7 @@ def _notebook_added_lines(
     deadline: Deadline,
 ) -> dict[str, set[int]]:
     """
-    Added lines of modified notebooks, from {rel: (old path, new script text)}.
+    Return added lines of modified notebooks, from {rel: (old path, new script text)}.
 
     Git's own diff is over notebook JSON, so each base-commit notebook is converted and
     its script diffed against the new script instead.
@@ -610,7 +613,7 @@ def _find_added_lines(
     repo_dir: Path,
     deadline: Deadline,
 ) -> dict[str, set[int]]:
-    """Added line numbers (in the target text) per file; unrecoverable files left out."""
+    """Return added line numbers (in the target text) per file; skip unrecoverable files."""
     modified_py = [rel for rel in texts if not changed[rel].is_added and not _is_notebook(rel)]
     modified_notebooks = {
         rel: (changed[rel].old_path, texts[rel])
@@ -656,7 +659,7 @@ def _new_code_file_units(
     changed: dict[str, _ChangedFile],
     added_by_rel: dict[str, set[int]],
 ) -> list[CodeUnit]:
-    """A new file's whole text, or a modified file's added lines as one snippet."""
+    """Return a new file's whole text, or a modified file's added lines as one snippet."""
     units: list[CodeUnit] = []
     for rel in file_sample:
         if rel not in added_by_rel:
@@ -915,7 +918,9 @@ def sample_code(  # noqa: C901
                 snapshot_units={"function": function_units, "file": file_units},
             )
             if score_units is not None:
-                sample.snapshot_scores = score_units("snapshot", sample.snapshot_units, deadline)
+                sample.snapshot_scores = score_units(
+                    "snapshot", sample.snapshot_units, deadline
+                )
 
             # New code runs after the snapshot is complete, so a failure here only nulls
             # the new-code columns.
